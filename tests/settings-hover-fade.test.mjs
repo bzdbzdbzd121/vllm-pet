@@ -5,25 +5,26 @@ import path from 'node:path'
 import vm from 'node:vm'
 import { fileURLToPath } from 'node:url'
 import { normalizeHoverFade } from '../src/shared/hover-fade.js'
+import { PHASE, phaseText } from '../src/shared/update-state.js'
 
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
 const SRC = fs.readFileSync(path.join(ROOT, 'src/renderer/ui/settings-panel.js'), 'utf8')
 
 /**
  * settings-panel.js 依赖 Vite（skin-loader 的 ?raw / .json），Node 里无法直接 import。
- * 这里执行**真实源码**（只把 listAvailableSkins 换成桩），断言纯函数行为与 patch/模板接线。
+ * 这里执行**真实源码**（只把外层 import 拆成工厂参数），断言纯函数行为与 patch/模板接线。
  * 用 runInThisContext 包成工厂函数：同一 realm 里返回的值才能用 deepEqual 比较。
  */
 function loadPanel() {
-  let src = SRC.replace(/^import \{[^}]*\} from '\.\.\/skins\/skin-loader\.js'$/m, '')
-  src = src.replace(/^import \{[^}]*\} from '\.\.\/\.\.\/shared\/hover-fade\.js'$/m, '')
+  // 去掉所有具名 import（Vite 专用模块无法在 Node 里解析），改由工厂参数注入
+  let src = SRC.replace(/^import \{[^}]*\} from '[^']+'\n?/gm, '')
   src = src.replace(/^export /gm, '')
   const factory = vm.runInThisContext(
-    `(function (listAvailableSkins, normalizeHoverFade, document, console) {\n${src}\n` +
+    `(function (listAvailableSkins, normalizeHoverFade, PHASE, phaseText, document, console) {\n${src}\n` +
       `return { hoverFadeFormState, hoverFadeFromForm, SettingsPanel }\n})`
   )
   const noDom = { createElement: () => { throw new Error('本测试不实例化 DOM') } }
-  return factory(async () => [], normalizeHoverFade, noDom, console)
+  return factory(async () => [], normalizeHoverFade, PHASE, phaseText, noDom, console)
 }
 
 const { hoverFadeFormState, hoverFadeFromForm } = loadPanel()

@@ -6,7 +6,12 @@ import {
   parseRelease,
   pickAsset,
   buildApplyScript,
-  buildWindowsApplyScript,
+  buildWindowsHelperScript,
+  buildProbeScript,
+  spawnPlanFor,
+  resolveHelperHost,
+  stagedPackageName,
+  helperScriptName,
   releasesApiUrl,
   releasePageUrl
 } from '../src/shared/update-core.js'
@@ -88,17 +93,159 @@ test('buildApplyScript(direct): AppImage 模式直接执行且不去隔离', () 
   assert.match(sh, /mv "\$BACKUP" "\$BUNDLE"/) // 回滚仍在
 })
 
-test('buildWindowsApplyScript: cmd 守护脚本等退出后静默安装并启动', () => {
-  const cmd = buildWindowsApplyScript({
-    pid: 1234,
-    setupPath: 'C:\\Users\\a\\AppData\\Roaming\\vllm-pet\\update\\Setup.exe',
-    targetExe: 'C:\\Users\\a\\AppData\\Local\\Programs\\vllm-pet\\vllm-pet.exe'
+/* ------------------------------------------------------------------ *
+ * Windows 助手：从 cmd 换成 VBS（消窗 + 无条件拉起 + 结果回执）
+ * ------------------------------------------------------------------ */
+
+const VBS = buildWindowsHelperScript({ waitMaxSec: 60, installMaxSec: 600 })
+
+test('buildWindowsHelperScript: 顺序为「等退出 → 跑安装器 → 无条件拉起 → 写结果」', () => {
+  const wait = VBS.indexOf('appGone = WaitProcessExit(appPid, waitMaxSec)')
+  const install = VBS.indexOf('RunInstaller argSetup, installMaxSec, rc, timedOut')
+  const relaunch = VBS.indexOf('If RunTarget(gTargetPath) Then')
+  const write = VBS.indexOf('WriteResult helperState, rc, relaunched')
+  for (const [name, idx] of [['等待', wait], ['安装', install], ['拉起', relaunch], ['写结果', write]]) {
+    assert.ok(idx > 0, `缺少「${name}」这一步`)
+  }
+  assert.ok(wait < install && install < relaunch && relaunch < write, '四步顺序必须固定')
+})
+
+test('buildWindowsHelperScript: 无条件拉起（不看退出码、不看看门狗）', () => {
+  // 拉起只受「目标 exe 是否存在」约束
+  assert.match(VBS, /If gFso\.FileExists\(gTargetPath\) Then/)
+  assert.match(VBS, /If RunTarget\(gTargetPath\) Then/)
+  // 不得出现「按退出码分支」的写法
+  assert.doesNotMatch(VBS, /\bIf\s+rc\b/i)
+  assert.doesNotMatch(VBS, /\brc\s*(<>|<=|>=|<|>)/i)
+  assert.doesNotMatch(VBS, /\brc\s*=\s*\d/i)
+  assert.doesNotMatch(VBS, /Select Case rc/i)
+  // "installer exit=" 只允许出现在日志行里
+  const exitLines = VBS.split('\r\n').filter((l) => l.includes('installer exit='))
+  assert.equal(exitLines.length, 1, 'installer exit= 只应出现在一处')
+  assert.match(exitLines[0].trim(), /^LogLine "installer exit="/)
+})
+
+test('buildWindowsHelperScript: 等旧进程用 WMI 且按进程号 + 映像名双判', () => {
+  assert.match(VBS, /Win32_Process WHERE ProcessId=/)
+  assert.match(VBS, /LCase\(p\.Name\) = LCase\(gImageName\)/) // 防进程号复用
+  assert.match(VBS, /WScript\.Sleep 500/) // 500 ms 一次，无忙等
+  assert.match(VBS, /E_HELPER_APP_STILL_RUNNING/) // 超时记码
+})
+
+test('buildWindowsHelperScript: 安装器参数与结果文件契约', () => {
+  assert.match(VBS, /\/S --updated --force-run/)
+  assert.match(VBS, /"helper"/) // 写结果文件（键名在内层引号里）
+  assert.match(VBS, /"installerExit"/)
+  assert.match(VBS, /"relaunch"/)
+  assert.match(VBS, /install-timeout/) // 超时只影响结果的 helper 字段
+  assert.match(VBS, /E_RELAUNCH_FAIL/)
+  assert.match(VBS, /\r\n/) // Windows 脚本用 CRLF
+  assert.ok(!VBS.split('\r\n').join('').includes('\n'), '不允许裸 LF')
+})
+
+test('buildWindowsHelperScript: 纯 ASCII、无中文字符、不依赖 cmd 工具链', () => {
+  assert.doesNotMatch(VBS, /[\u4e00-\u9fff]/, '脚本正文不得含中文')
+  assert.ok(/^[\x09\x0a\x0d\x20-\x7e]*$/.test(VBS), '正文只允许可打印 ASCII')
+  assert.doesNotMatch(VBS, /tasklist/i)
+  assert.doesNotMatch(VBS, /\bfind\b/i)
+  // 只禁止 cmd 的 `timeout /t` 轮询；字符串 "install-timeout" 是结果文件的规定取值（方案 §7.B）
+  assert.doesNotMatch(VBS, /\btimeout\s+\/t\b/i)
+  assert.doesNotMatch(VBS, /cmd\.exe/i)
+  assert.doesNotMatch(VBS, /MsgBox/i) // //B 下 MsgBox 会被吞，失败只靠日志与结果
+})
+
+test('buildWindowsHelperScript: 纯函数 + 看门狗上限可注入（常量关）', () => {
+  assert.match(VBS, /waitMaxSec = CLng\(argWait\)/)
+  // 纯函数：同参数两次生成结果逐字节相同
+  assert.equal(buildWindowsHelperScript({ waitMaxSec: 60, installMaxSec: 600 }), VBS)
+  // 脚本正文里没有硬编码的上限（上限一律走命令行参数）
+  assert.doesNotMatch(VBS, /\b600\b/)
+  assert.doesNotMatch(VBS, /\b60\b/)
+})
+
+test('buildProbeScript: 写 token 文件、纯 ASCII', () => {
+  const probe = buildProbeScript()
+  assert.match(probe, /WScript\.Arguments\(0\)/)
+  assert.match(probe, /CreateTextFile/)
+  assert.match(probe, /WScript\.Quit 0/)
+  assert.doesNotMatch(probe, /[\u4e00-\u9fff]/)
+  assert.ok(/^[\x09\x0a\x0d\x20-\x7e]*$/.test(probe))
+})
+
+const HELPER_INPUT = {
+  host: 'wscript',
+  systemRoot: 'C:\\Windows',
+  scriptPath: 'C:\\d\\update\\apply-update-1234-20261126T075812.vbs',
+  pid: 1234,
+  setupPath: 'C:\\d\\update\\vllm-pet-0.3.5.exe',
+  targetExe: 'C:\\p\\vllm-pet\\vllm-pet.exe',
+  logPath: 'C:\\d\\update\\update-helper.log',
+  resultPath: 'C:\\d\\update\\result.json',
+  waitMaxSec: 60,
+  installMaxSec: 600
+}
+
+test('spawnPlanFor(wscript): 宿主、参数顺序与数量、结果路径', () => {
+  const plan = spawnPlanFor(HELPER_INPUT)
+  assert.equal(plan.host, 'wscript')
+  assert.equal(plan.cmd, 'C:\\Windows\\System32\\wscript.exe')
+  assert.deepEqual(plan.args, [
+    '//B',
+    '//NoLogo',
+    HELPER_INPUT.scriptPath,
+    '1234',
+    HELPER_INPUT.setupPath,
+    HELPER_INPUT.targetExe,
+    HELPER_INPUT.logPath,
+    HELPER_INPUT.resultPath,
+    '60',
+    '600'
+  ])
+  assert.equal(plan.args.length, 10)
+  assert.equal(plan.options.detached, true)
+  assert.equal(plan.options.stdio, 'ignore')
+  assert.equal(plan.options.windowsHide, true)
+  assert.equal(plan.expectResultPath, HELPER_INPUT.resultPath)
+})
+
+test('spawnPlanFor(direct): 直接拉安装器且必须带 /S --updated --force-run', () => {
+  const plan = spawnPlanFor({ ...HELPER_INPUT, host: 'direct' })
+  assert.equal(plan.host, 'direct')
+  assert.equal(plan.cmd, HELPER_INPUT.setupPath)
+  assert.deepEqual(plan.args, ['/S', '--updated', '--force-run'])
+  assert.equal(plan.expectResultPath, null) // 降级路径没有助手回执
+  assert.equal(plan.options.detached, true)
+  assert.equal(plan.options.windowsHide, true)
+})
+
+test('spawnPlanFor: 缺参数直接报错（不允许静默生成半成品命令）', () => {
+  assert.throws(() => spawnPlanFor({ host: 'wscript', setupPath: 'C:\\x.exe' }), /scriptPath/)
+  assert.throws(() => spawnPlanFor({ host: 'direct' }), /setupPath/)
+})
+
+test('resolveHelperHost: 探针通过走 wscript，否则降级为 direct', () => {
+  assert.deepEqual(resolveHelperHost({ platform: 'win32', probeOk: true }), {
+    host: 'wscript',
+    degraded: false,
+    reason: null
   })
-  assert.match(cmd, /PID eq %PID%/) // 轮询旧进程
-  assert.match(cmd, /1234/)
-  assert.match(cmd, /"%SETUP%" \/S/) // NSIS 静默安装
-  assert.match(cmd, /start "" "%TARGET%"/) // 启动新版
-  assert.match(cmd, /\r\n/) // cmd 需要 CRLF
+  const fallback = resolveHelperHost({ platform: 'win32', probeOk: false })
+  assert.equal(fallback.host, 'direct')
+  assert.equal(fallback.degraded, true)
+  assert.equal(fallback.reason, 'script-host-unavailable')
+})
+
+test('stagedPackageName: 形如 vllm-pet-<版本>.exe，且不得等于 vllm-pet.exe', () => {
+  assert.equal(stagedPackageName('0.3.5', 'exe'), 'vllm-pet-0.3.5.exe')
+  assert.equal(stagedPackageName('v0.3.5', 'exe'), 'vllm-pet-0.3.5.exe')
+  assert.notEqual(stagedPackageName('0.3.5', 'exe').toLowerCase(), 'vllm-pet.exe')
+  assert.equal(stagedPackageName('0.3.5', 'zip'), 'vllm-pet-0.3.5.zip')
+})
+
+test('helperScriptName: 带进程号与时间戳，避免同名脚本被覆盖', () => {
+  const name = helperScriptName(1234, new Date('2026-11-26T07:58:12.345Z'))
+  assert.equal(name, 'apply-update-1234-20261126T075812.vbs')
+  assert.notEqual(helperScriptName(1234, new Date('2026-11-26T07:58:13.000Z')), name)
 })
 
 test('URL 常量', () => {

@@ -7,6 +7,7 @@
  */
 import { listAvailableSkins } from '../skins/skin-loader.js'
 import { normalizeHoverFade } from '../../shared/hover-fade.js'
+import { PHASE, phaseText } from '../../shared/update-state.js'
 
 /** 面板回填：把 hoverFade 归一化成表单初值（勾选状态 + 0–100 整数百分比） */
 export function hoverFadeFormState(config) {
@@ -58,6 +59,8 @@ export class SettingsPanel {
     this.onSaved = onSaved || (() => {})
     this.onClose = onClose || (() => {})
     this.el = null
+    /** 更新状态订阅的解绑函数（面板关闭时调用） */
+    this._offUpdate = null
   }
 
   get isOpen() {
@@ -146,6 +149,7 @@ export class SettingsPanel {
       <div class="section">⬆️ 更新</div>
       <div class="check"><input type="checkbox" name="autoUpdate" ${config.update?.autoCheck !== false ? 'checked' : ''}><span>启动时自动检查更新</span></div>
       <button class="btn-update" type="button" ${this.bridge ? '' : 'disabled'}>检查更新</button>
+      <div class="update-status" data-update-status hidden style="margin-top:8px;color:#9fc0c9;font-size:12px;line-height:1.5;white-space:pre-line"></div>
       ${this.bridge ? '' : '<div class="hint">浏览器预览模式不支持检查更新</div>'}
 
       <div class="actions">
@@ -161,11 +165,18 @@ export class SettingsPanel {
       const btn = el.querySelector('.btn-update')
       btn.textContent = '检查中…'
       btn.disabled = true
-      Promise.resolve(this.bridge?.checkUpdate?.()).finally(() => {
-        btn.textContent = '检查更新'
-        btn.disabled = false
-      })
+      Promise.resolve(this.bridge?.checkUpdate?.())
+        .then((result) => {
+          // check 的返回值至少带阶段；后续进度由 update:state 推送
+          if (result && result.phase) this.renderUpdateState(result)
+        })
+        .finally(() => {
+          btn.textContent = '检查更新'
+          btn.disabled = false
+        })
     })
+    // 更新状态订阅：本阶段只用于显示阶段与失败详情（含错误码与日志路径）
+    this._offUpdate = this.bridge?.onUpdateState?.((state) => this.renderUpdateState(state))
     el.querySelector('.btn-close').addEventListener('click', () => this.close())
     // 拖动滑块时实时显示百分比（保存前就能看到数值）
     el.querySelector('[name="hoverFadeOpacity"]')?.addEventListener('input', (e) => {
@@ -219,7 +230,30 @@ export class SettingsPanel {
     })
   }
 
+  /**
+   * 更新区状态行：阶段 + （失败时）错误码与日志路径。
+   * 数据只来自主进程的状态对象，面板自己不猜当前在干什么。
+   */
+  renderUpdateState(state) {
+    const el = this.el?.querySelector('[data-update-status]')
+    if (!el || !state || !state.phase) return
+    const parts = [`阶段：${phaseText(state.phase)}`]
+    if (state.version) parts.push(`版本：v${state.version}`)
+    if (state.phase === PHASE.DOWNLOADING && state.total > 0) {
+      parts.push(`${Math.min(99, Math.round((state.received / state.total) * 100))}%`)
+    }
+    if (state.phase === PHASE.FAILED) {
+      if (state.errorCode) parts.push(`错误码：${state.errorCode}`)
+    }
+    if (state.logPath) parts.push(`日志：${state.logPath}`)
+    el.hidden = false
+    el.textContent = parts.join('\n')
+  }
+
   close() {
+    // 解订阅，避免面板关闭后回调往已移除的节点上写
+    this._offUpdate?.()
+    this._offUpdate = null
     this.el?.remove()
     this.el = null
     this.onClose()

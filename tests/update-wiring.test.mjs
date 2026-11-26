@@ -1,0 +1,110 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+/**
+ * 接线测试：阶段 1 的关键行为有两处**只能从源码结构上守住**（纯函数测不到）：
+ *   1. Windows 暂存只写凭据与脚本，**不启动**助手（否则「稍后」又会留下悬挂进程）；
+ *   2. 助手只在 before-quit（prepareForQuit）启动，且启动 6 小时节流、启动恢复真的接上了。
+ * 与 tests/hover-fade-wiring.test.mjs 同一套路：读源码断言接线，不实例化 Electron。
+ */
+const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..')
+const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8')
+
+const UPDATER = read('src/main/updater.js')
+const MAIN = read('src/main/main.js')
+const PRELOAD = read('src/main/preload.cjs')
+const PANEL = read('src/renderer/ui/settings-panel.js')
+const CORE = read('src/shared/update-core.js')
+
+/** 截取一个方法体（从「两个空格缩进的方法定义」到下一个同缩进的方法/结尾），
+ *  用于「在这个方法里不该出现 X」这类断言（避免命中注释里的提及） */
+function methodBody(src, signature) {
+  const start = src.indexOf(`\n  ${signature}`)
+  assert.ok(start >= 0, `找不到方法 ${signature}`)
+  const rest = src.slice(start + signature.length + 3)
+  const end = rest.search(/\n {2}(?:async )?[_a-zA-Z]+\s*\(/)
+  return end < 0 ? rest : rest.slice(0, end)
+}
+
+test('update-core: cmd 生成器已删除，只保留 VBS 助手', () => {
+  assert.doesNotMatch(CORE, /buildWindowsApplyScript/)
+  assert.doesNotMatch(CORE, /tasklist/)
+  assert.match(CORE, /export function buildWindowsHelperScript/)
+  assert.match(CORE, /export function buildProbeScript/)
+  assert.match(CORE, /export function spawnPlanFor/)
+})
+
+test('updater: Windows 暂存不启动进程（只写 pending.json 与 VBS 脚本）', () => {
+  const body = methodBody(UPDATER, 'async _stageWindows(')
+  assert.doesNotMatch(body, /spawn\(/, '暂存阶段不得 spawn')
+  assert.doesNotMatch(body, /_spawnHelper/, '暂存阶段不得启动助手')
+  assert.match(body, /buildWindowsHelperScript/)
+  assert.match(body, /writePending/)
+  assert.match(body, /clearResult/) // 上一次的回执不能影响这次判定
+  assert.match(body, /_probeScriptHost/)
+})
+
+test('updater: 助手只在 prepareForQuit 启动，且有一次性标记', () => {
+  const body = methodBody(UPDATER, 'prepareForQuit()')
+  assert.match(body, /_commitStarted/, '必须有一次性标记，避免 before-quit 被多次触发时重复启动')
+  assert.match(body, /_spawnHelperPlan|_spawnDirectPlan/)
+
+  // spawnPlanFor 只出现在「提交/降级」三处；暂存阶段不出现
+  const plans = UPDATER.match(/spawnPlanFor\(/g) || []
+  assert.equal(plans.length, 3, 'spawnPlanFor 只应在提交阶段调用（主路 + 降级 + 失败兜底）')
+})
+
+test('updater: 启动恢复靠版本核验，失败保留安装包并记录失败详情', () => {
+  const body = methodBody(UPDATER, 'recover()')
+  assert.match(body, /decideRecovery/)
+  assert.match(body, /mergeHelperLog/)
+  assert.match(body, /rotate/)
+  assert.match(body, /_cleanupStaged/) // 成功才清场
+  assert.match(body, /_lastFailure/) // 失败要能把原因带到界面
+})
+
+test('updater: 检查请求 15 秒超时 + 自动检查 6 小时节流 + 失败分类', () => {
+  assert.match(UPDATER, /CHECK_TIMEOUT_MS = 15_000/)
+  assert.match(UPDATER, /AUTO_CHECK_MIN_INTERVAL_MS = 6 \* 60 \* 60 \* 1000/)
+  assert.match(UPDATER, /lastCheckAt/)
+  assert.match(UPDATER, /classifyError\('check'/)
+  assert.match(UPDATER, /rateLimitReset/)
+  // 自动检查失败只写日志，不切失败态
+  assert.match(UPDATER, /自动检查失败只写日志/)
+})
+
+test('updater: 对话框的 Esc 落在安全项（稍后 / 退出时安装）', () => {
+  // 默认 Esc = 最后一项（下载完成 = 「退出时安装」、前往下载 = 「取消」）
+  assert.match(UPDATER, /cancelId: Math\.max\(0, Math\.min\(buttons\.length - 1, cancelIndex\)\)/)
+  // 检查提示三项：Esc 必须落在「稍后提醒」，不能是「查看发布页」
+  assert.match(UPDATER, /\{ cancelIndex: 1 \}/)
+  assert.match(UPDATER, /choice === 1 \|\| choice === 2/)
+})
+
+test('main: 托盘由状态驱动、失败弹气泡、before-quit 提交、启动即恢复', () => {
+  assert.match(MAIN, /function rebuildTrayMenu\(\)/)
+  assert.doesNotMatch(MAIN, /rebuildTrayMenu\(text\)/)
+  assert.match(MAIN, /updater\?\.trayItem\?\.\(\)/)
+  assert.match(MAIN, /webContents\.send\('update:state'/)
+  assert.match(MAIN, /displayBalloon/)
+  assert.match(MAIN, /prepareForQuit\(\)/)
+  assert.match(MAIN, /updater\.recover\(\)/)
+  assert.match(MAIN, /lastCheckAt/)
+})
+
+test('preload: 暴露 onUpdateState 订阅且可解绑', () => {
+  assert.match(PRELOAD, /onUpdateState: \(cb\) =>/)
+  assert.match(PRELOAD, /ipcRenderer\.on\('update:state'/)
+  assert.match(PRELOAD, /removeListener\('update:state'/)
+})
+
+test('settings-panel: 更新区显示阶段与错误码，并在关闭时解订阅', () => {
+  assert.match(PANEL, /data-update-status/)
+  assert.match(PANEL, /onUpdateState/)
+  assert.match(PANEL, /phaseText/)
+  assert.match(PANEL, /错误码/)
+  assert.match(PANEL, /_offUpdate\?\.\(\)/)
+})

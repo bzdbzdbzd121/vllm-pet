@@ -4,11 +4,18 @@
  * 为什么不用 electron-updater：macOS 上它强制要求 Apple 开发者签名；
  * 而程序内通过 fetch 下载的文件不会被打 quarantine 标记，未签名包也能顺畅自更新。
  *
- * 各平台方案：
+ * 各平台方案（阶段 1 现状）：
  *   macOS（.app）       — 下载 zip → ditto 解压 → 守护脚本换包（旧包入废纸篓）→ 重启
- *   Windows（NSIS 安装版）— 下载 Setup.exe → cmd 守护脚本等退出后 /S 静默覆盖 → 启动新版
+ *   Windows（NSIS 安装版）— 下载 Setup.exe → 校验 → 写 pending.json 与 VBS 助手脚本（**不启动**）
+ *                          → 退出时（before-quit）才启动 wscript 助手：等退出 → 安装 → 无条件拉起 → 写结果
  *   Linux（AppImage）    — 下载新 AppImage 到同目录 .new → 守护脚本换文件（.old 备份）→ 重启
  *   其他（deb / 便携版 / 开发模式 / 无写权限）— 自动降级为跳 Release 页手动更新
+ *
+ * 平台差异（刻意保留，勿误以为已统一）：macOS/Linux 的助手脚本仍在「暂存时」启动，
+ * 也没有 pending/result 回执与版本核验 —— 本环境无实机可验证，相关硬化列入后续项（方案 §3.6 / §6.3 P4）。
+ *
+ * 安装阶段的成败只看版本：这个辅助式安装器成功路径不把退出码置 0，失败路径是裸 Quit（不赋码），
+ * 所以「退出码 0 = 成功」会误判。判定逻辑在 shared/update-recovery.js（纯函数，可 100% 单测）。
  */
 import { app, dialog, shell, net } from 'electron'
 import { spawn } from 'node:child_process'
@@ -23,85 +30,270 @@ import {
   parseRelease,
   pickAsset,
   buildApplyScript,
-  buildWindowsApplyScript
+  buildWindowsHelperScript,
+  buildProbeScript,
+  spawnPlanFor,
+  resolveHelperHost,
+  stagedPackageName,
+  helperScriptName,
+  probeScriptName,
+  wscriptPath
 } from '../shared/update-core.js'
+import { classifyError, errorInfo, E } from '../shared/update-errors.js'
+import { createUpdateState, statusAfter, trayItemFor, PHASE } from '../shared/update-state.js'
+import { decideRecovery } from '../shared/update-recovery.js'
+import { UpdateLog } from './update-log.js'
 import { downloadFile, extractZip, findAppBundle } from './download.js'
 
-const CHECK_TIMEOUT_MS = 8000
+/** 检查更新的请求上限（原 8 秒太紧：慢链路/代理首包经常 8 秒开外） */
+const CHECK_TIMEOUT_MS = 15_000
+/** 自动检查节流：配额 60 次/小时，6 小时一次足够 */
+const AUTO_CHECK_MIN_INTERVAL_MS = 6 * 60 * 60 * 1000
+/** 宿主探针上限（写一个 token 文件即算可用） */
+const PROBE_TIMEOUT_MS = 2000
+/** 助手等待旧进程退出的看门狗 */
+const HELPER_WAIT_MAX_SEC = 60
+/** 安装看门狗（辅助式静默安装的实测上限远小于此） */
+const HELPER_INSTALL_MAX_SEC = 600
+/** 进度推送节流：≥250 ms 或 ≥1% 变化才推一次（否则托盘与面板会每块数据闪一下） */
+const PROGRESS_MIN_INTERVAL_MS = 250
+const PROGRESS_MIN_STEP_PCT = 1
+
+/** 看门狗上限可用环境变量临时缩短（仅用于真机验证，见方案 §7.C.2） */
+function watchdogSec(envName, fallbackSec) {
+  const ms = Number(process.env[envName])
+  return Number.isFinite(ms) && ms > 0 ? Math.max(1, Math.round(ms / 1000)) : fallbackSec
+}
 
 export class UpdateService {
   /**
    * @param {{
    *   repo?: string,
    *   getVersion?: () => string,
-   *   getAutoCheck?: () => boolean,
-   *   onProgress?: (text: string) => void,
-   *   parentWindow?: () => import('electron').BrowserWindow|null
+   *   getUpdateConfig?: () => { autoCheck?: boolean, lastCheckAt?: number },
+   *   markCheckedAt?: (ts: number) => void,
+   *   onState?: (state: object) => void,
+   *   parentWindow?: () => import('electron').BrowserWindow|null,
+   *   log?: UpdateLog,
+   *   userDataDir?: string
    * }} opts
    */
-  constructor({ repo = UPDATE_REPO, getVersion, getAutoCheck, onProgress, parentWindow } = {}) {
+  constructor({
+    repo = UPDATE_REPO,
+    getVersion,
+    getUpdateConfig,
+    markCheckedAt,
+    onState,
+    parentWindow,
+    log,
+    userDataDir
+  } = {}) {
     this.repo = repo
     this.getVersion = getVersion || (() => app.getVersion())
-    this.getAutoCheck = getAutoCheck || (() => true)
-    this.onProgress = onProgress || (() => {})
+    this.getUpdateConfig = getUpdateConfig || (() => ({ autoCheck: true }))
+    this.markCheckedAt = markCheckedAt || (() => {})
+    this.onState = onState || (() => {})
     this.parentWindow = parentWindow || (() => null)
-    this._busy = false
+    this.log = log || new UpdateLog({ userDataDir: userDataDir || app.getPath('userData') })
+    this.state = createUpdateState({ logPath: this.log.logPath })
+    /** 已暂存、等退出时安装的更新（Windows 侧才有回执协议） */
+    this._staged = null
+    /** before-quit 可能被多次触发（或某个处理器取消了退出）→ 只允许启动一次助手 */
+    this._commitStarted = false
+    this._checkInFlight = false
+    this._lastFailure = null
+    this._lastEmit = 0
+    this._lastPct = 0
   }
 
-  /** 启动后延时自动检查（静默：无更新/失败都不打扰） */
+  /** 当前状态快照（单一事实来源，供托盘/面板/IPC 读取） */
+  getState() {
+    return { ...this.state }
+  }
+
+  /** 最近一次失败的详情（托盘「查看详情」与对话框共用） */
+  getLastFailure() {
+    return this._lastFailure ? { ...this._lastFailure } : null
+  }
+
+  /** 托盘菜单项（由状态对象算出，取代旧的 progressText 旁路） */
+  trayItem() {
+    return trayItemFor(this.state, (code) => errorInfo(code))
+  }
+
+  /** 启动后延时自动检查（静默：无更新/失败都不打扰，只写日志） */
   scheduleAutoCheck(delayMs = 6000) {
     setTimeout(() => {
-      if (this.getAutoCheck()) this.check({ manual: false }).catch(() => {})
+      if (this.getUpdateConfig()?.autoCheck === false) return
+      this.check({ manual: false }).catch(() => {})
     }, delayMs)
   }
 
+  /* ------------------------------------------------------------------ *
+   * 启动恢复：安装阶段到底成没成，只看「跑起来的进程自己报的版本」
+   * ------------------------------------------------------------------ */
+
   /**
-   * 检查更新主流程。manual=true 时反馈所有结果（包括"已是最新"和失败原因）。
-   * @returns {Promise<{ hasUpdate: boolean, version?: string }>}
+   * 启动时调用一次。有 pending.json 就判定上次安装的结果；成功则清场，失败则保留安装包并给出原因。
+   * @returns {null|{ outcome: string, code: string|null, title?: string, hint?: string,
+   *                 retryable?: boolean, detail?: string, logPath?: string, pkgPath?: string }}
+   */
+  recover() {
+    // 启动时轮转日志（超过 1 MiB 就换新文件，保留 3 份）
+    this.log.rotate()
+    // 先把助手日志并入主日志（助手是独立进程，只有下次启动才读得到）
+    const merged = this.log.mergeHelperLog()
+    if (merged > 0) this.log.append('recover', '已并入更新助手日志', { fields: `lines=${merged}` })
+
+    const pending = this.log.readPending()
+    if (!pending) return null
+
+    const actualVersion = this.getVersion()
+    const decision = decideRecovery({ pending, actualVersion, result: this.log.readResult() })
+    this.log.append('recover', `上次更新的判定：${decision.outcome}`, {
+      code: decision.code,
+      fields: decision.detail
+    })
+
+    if (decision.outcome === 'ok') {
+      this._cleanupStaged(pending)
+      // 用重启后的版本核验成功，记一行就好，不打扰用户
+      this.log.append('recover', '上次更新已生效', { fields: `version=${actualVersion}` })
+      return decision
+    }
+
+    const info = errorInfo(decision.code)
+    // 保留安装包与凭据：用户可能需要「重试安装」或手动运行；下次退出时会再试一次
+    this._staged = { ...pending, kind: 'win-nsis', restored: true }
+    this._commitStarted = false
+    this._lastFailure = {
+      code: info.code,
+      title: info.title,
+      hint: info.hint,
+      retryable: info.retryable,
+      detail: decision.detail,
+      logPath: this.log.logPath,
+      pkgPath: pending.pkgPath || null
+    }
+    this._setState(
+      statusAfter(this.state, 'FAIL', { errorCode: info.code, version: pending.version || null })
+    )
+    return { ...decision, ...this._lastFailure }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 检查更新
+   * ------------------------------------------------------------------ */
+
+  /**
+   * @param {{ manual?: boolean }} [opts] manual=true 时反馈所有结果（含「已是最新」与失败原因）
+   * @returns {Promise<{ hasUpdate: boolean, phase: string, version?: string|null, errorCode?: string|null }>}
    */
   async check({ manual = false } = {}) {
-    if (this._busy) return { hasUpdate: false }
-    this._busy = true
-    try {
-      const release = await this._fetchLatest()
-      if (!release) {
-        if (manual) await this._info('检查更新失败', '无法获取最新版本信息，请稍后再试。', true)
-        return { hasUpdate: false }
+    if (this._checkInFlight) return { hasUpdate: false, phase: this.state.phase }
+    if (this._staged) {
+      // 已就绪：再检查一次只会把用户绕晕（且阶段 1 不提供撤销）
+      if (manual) {
+        await this._info(
+          '更新已就绪',
+          `v${this._staged.version || ''} 已下载完成，退出小V时会安装。\n\n日志：${this.log.logPath}`
+        )
       }
+      return { hasUpdate: false, phase: this.state.phase, version: this._staged.version || null }
+    }
+
+    if (!manual) {
+      const last = Number(this.getUpdateConfig()?.lastCheckAt) || 0
+      if (last > 0 && Date.now() - last < AUTO_CHECK_MIN_INTERVAL_MS) {
+        this.log.append('check', '自动检查节流中，本次跳过', {
+          fields: `lastCheckAt=${new Date(last).toISOString()}`
+        })
+        return { hasUpdate: false, phase: this.state.phase }
+      }
+    }
+
+    this._checkInFlight = true
+    this._transition('CHECK_START')
+    this.log.append('check', manual ? '手动检查更新' : '自动检查更新')
+    try {
+      // 只有「拿版本信息」这一步的错误算检查阶段；下载/暂存有自己的分类
+      let release = null
+      try {
+        release = await this._fetchLatest()
+      } catch (err) {
+        const info = classifyError('check', err, err?._ctx || {})
+        this.log.append('check', info.title, { code: info.code, fields: info.detail })
+        this._lastFailure = this._failureOf(info)
+        // 打扰边界：自动检查失败只写日志（不弹窗、不弹气泡、不切失败态）
+        if (manual) {
+          this._transition('FAIL', { errorCode: info.code })
+          await this._failureDialog(info)
+        } else {
+          this._transition('RESET')
+        }
+        return { hasUpdate: false, phase: this.state.phase, errorCode: info.code }
+      }
+
       const current = this.getVersion()
       if (!isNewerVersion(release.version, current)) {
+        this._transition('CHECK_NONE')
+        this.log.append('check', '已是最新版本', { fields: `version=${current}` })
         if (manual) await this._info('已是最新', `当前版本 v${current} 已是最新版本。`)
-        return { hasUpdate: false }
+        return { hasUpdate: false, phase: this.state.phase }
       }
 
-      const target = this._installTarget()
-      const canAutoInstall = !!target && !!pickAsset(release.assets, process.platform, process.arch)
-      const notes = release.notes.trim().slice(0, 400)
-      const detail = `当前版本：v${current}\n最新版本：v${release.version}${notes ? `\n\n${notes}` : ''}`
-
-      if (canAutoInstall) {
-        const choice = await this._ask(`发现新版本 v${release.version}`, detail, ['立即更新', '稍后提醒', '查看发布页'])
-        if (choice === 2) await shell.openExternal(release.pageUrl)
-        else if (choice === 0) await this._downloadAndInstall(release)
-      } else {
-        const choice = await this._ask(
-          `发现新版本 v${release.version}`,
-          `${detail}\n\n请前往发布页下载安装。`,
-          ['前往下载', '稍后提醒']
-        )
-        if (choice === 0) await shell.openExternal(release.pageUrl)
-      }
-      return { hasUpdate: true, version: release.version }
-    } catch (err) {
-      if (manual) await this._info('检查更新失败', String(err?.message || err), true)
-      return { hasUpdate: false }
+      this._transition('CHECK_FOUND', { version: release.version })
+      this.log.append('check', '发现新版本', { fields: `current=${current} latest=${release.version}` })
+      await this._promptAndRun(release, current)
+      return { hasUpdate: true, phase: this.state.phase, version: release.version }
     } finally {
-      this._busy = false
-      this.onProgress('')
+      this._checkInFlight = false
+      this.markCheckedAt(Date.now())
     }
   }
 
-  /** 拉取最新 Release 并解析；失败返回 null。net.fetch 走 Chromium 网络栈，遵循系统代理 */
+  /** 对话框 + 分发到下载流程（检查阶段之外的部分不该长在 check 里） */
+  async _promptAndRun(release, current) {
+    const target = this._installTarget()
+    const asset = target && pickAsset(release.assets, process.platform, process.arch)
+    const notes = release.notes.trim().slice(0, 400)
+    const detail = `当前版本：v${current}\n最新版本：v${release.version}${notes ? `\n\n${notes}` : ''}`
+
+    if (!target || !asset) {
+      // 阶段 3 会把「便携版 / 开发模式」拆成独立码；本阶段只保证不静默下载 + 引导发布页
+      const code = asset ? E.UNSUPPORTED_DEV : E.NO_ASSET
+      const info = errorInfo(code)
+      this.log.append('select', info.title, {
+        code,
+        fields: `target=${target ? target.kind : 'none'} asset=${asset ? asset.name : 'none'}`
+      })
+      const choice = await this._ask(
+        `发现新版本 v${release.version}`,
+        `${detail}\n\n${info.title}：请前往发布页手动下载安装。`,
+        ['前往下载', '稍后提醒']
+      )
+      if (choice === 0) await shell.openExternal(release.pageUrl)
+      this._transition('RESET')
+      return
+    }
+
+    const choice = await this._ask(
+      `发现新版本 v${release.version}`,
+      detail,
+      ['立即更新', '稍后提醒', '查看发布页'],
+      // Esc / 关窗 = 「稍后提醒」：旧实现的 cancelId 落在最后一项（= 直接开浏览器，属误操作）
+      { cancelIndex: 1 }
+    )
+    if (choice === 1 || choice === 2) {
+      if (choice === 2) await shell.openExternal(release.pageUrl)
+      // Esc / 关窗 = 最后一项 = 「稍后提醒」（旧实现是「查看发布页」= 误开浏览器）
+      this._transition('PROMPT_DISMISS')
+      return
+    }
+    await this._downloadAndStage(release, target, asset)
+  }
+
+  /** 拉取最新 Release 并解析；失败抛错（由 check 统一分类）。net.fetch 走 Chromium 栈，遵循系统代理 */
   async _fetchLatest() {
     const api = process.env.VLLM_PET_UPDATE_API || releasesApiUrl(this.repo)
     const ctrl = new AbortController()
@@ -111,10 +303,25 @@ export class UpdateService {
         headers: { 'User-Agent': 'vllm-pet-updater', Accept: 'application/vnd.github+json' },
         signal: ctrl.signal
       })
-      if (!res.ok) return null
-      return parseRelease(await res.json())
-    } catch {
-      return null
+      if (!res.ok) {
+        // HTTP 状态与限流头都带上，由 classifyError 定性（限流要能给恢复时间）
+        throw Object.assign(new Error(`HTTP ${res.status}`), {
+          _ctx: {
+            httpStatus: res.status,
+            rateLimitRemaining: toNumberOrNull(res.headers.get('x-ratelimit-remaining')),
+            rateLimitReset: toNumberOrNull(res.headers.get('x-ratelimit-reset'))
+          }
+        })
+      }
+      let json = null
+      try {
+        json = await res.json()
+      } catch {
+        throw Object.assign(new Error('版本信息不是合法 JSON'), { code: E.CHECK_PARSE })
+      }
+      const release = parseRelease(json)
+      if (!release) throw Object.assign(new Error('版本信息缺少可识别的版本号'), { code: E.CHECK_PARSE })
+      return release
     } finally {
       clearTimeout(timer)
     }
@@ -134,6 +341,7 @@ export class UpdateService {
     }
     if (process.platform === 'win32') {
       // NSIS 默认装在 ...\Programs\vllm-pet\vllm-pet.exe；便携版文件名带版本号，排除
+      // 注：形态守卫（便携版 / 开发模式显式拒绝）属阶段 3，本阶段维持既有判定
       return /^vllm-pet\.exe$/i.test(path.basename(exe)) ? { kind: 'win-nsis', path: exe } : null
     }
     if (process.platform === 'linux') {
@@ -142,71 +350,101 @@ export class UpdateService {
     return null
   }
 
-  /** 下载 → 按平台布置更新 → 提示重启（立即或下次退出时生效） */
-  async _downloadAndInstall(release) {
-    const target = this._installTarget()
-    const asset = target && pickAsset(release.assets, process.platform, process.arch)
-    if (!target || !asset) {
-      await this._info('无法自动更新', '当前环境不支持自动更新，请前往发布页手动下载。', true)
-      await shell.openExternal(release.pageUrl)
-      return
-    }
+  /* ------------------------------------------------------------------ *
+   * 下载 → 校验 → 暂存（Windows 只写凭据与脚本，不启动助手）
+   * ------------------------------------------------------------------ */
+
+  async _downloadAndStage(release, target, asset) {
     try {
       fs.accessSync(target.path, fs.constants.W_OK)
       fs.accessSync(path.dirname(target.path), fs.constants.W_OK)
     } catch {
+      const info = errorInfo(E.NO_WRITE_PERM)
       const choice = await this._ask(
-        '没有写入权限',
-        `无法写入 ${target.path}，请手动下载安装新版本。`,
+        info.title,
+        `无法写入 ${target.path}。\n\n${info.hint}`,
         ['前往下载', '取消']
       )
       if (choice === 0) await shell.openExternal(release.pageUrl)
+      this._transition('PROMPT_DISMISS')
       return
     }
 
-    // 下载（AppImage 直接落到目标同目录，保证 mv 不跨文件系统）
     const updateDir = path.join(app.getPath('userData'), 'update')
     const ext = { 'mac-app': 'zip', 'win-nsis': 'exe', 'linux-appimage': 'AppImage' }[target.kind]
+    // AppImage 直接落到目标同目录，保证 mv 不跨文件系统
     const pkgPath =
       target.kind === 'linux-appimage'
         ? `${target.path}.new`
-        : path.join(updateDir, `vllm-pet-${release.version}.${ext}`)
-    this.onProgress(`正在下载 v${release.version}…`)
+        : path.join(updateDir, stagedPackageName(release.version, ext))
+
+    this._transition('DOWNLOAD_START', { version: release.version })
+    this.log.append('download', '开始下载安装包', {
+      fields: `asset=${asset.name} bytes=${asset.size || 0}`
+    })
     try {
-      // net.fetch 走 Chromium 网络栈：大文件下载同样遵循系统代理
-      await downloadFile(asset.url, pkgPath, (received, total) => {
-        this.onProgress(
-          total > 0
-            ? `正在下载 v${release.version} ${Math.round((received / total) * 100)}%`
-            : `正在下载 v${release.version} ${(received / 1024 / 1024).toFixed(0)}MB`
-        )
-      }, undefined, net.fetch)
+      // net.fetch 走 Chromium 网络栈：大文件下载同样遵循系统代理（不得换成 Node 原生 fetch）
+      // 注意：下载层的分层超时/重试/体积校验属阶段 2，这里的 timeoutMs 仍是既有行为
+      await downloadFile(
+        asset.url,
+        pkgPath,
+        (received, total) => this._progress(received, total),
+        undefined,
+        net.fetch
+      )
     } catch (err) {
-      await this._info('下载失败', `${String(err?.message || err)}\n\n可前往发布页手动下载。`, true)
+      const info = classifyError('download', err, { expectedBytes: asset.size })
+      this._failure(info, 'download')
+      await this._failureDialog(info)
       return
     }
 
+    this._transition('DOWNLOAD_DONE')
+    this.log.append('download', '下载完成', { fields: `pkg=${path.basename(pkgPath)}` })
     try {
-      if (target.kind === 'mac-app') await this._stageMac(release, pkgPath, target.path)
-      else if (target.kind === 'win-nsis') this._stageWindows(release, pkgPath, target.path)
-      else this._stageAppImage(release, pkgPath, target.path)
+      await this._stage(release, pkgPath, target, asset)
     } catch (err) {
-      await this._info('更新准备失败', `${String(err?.message || err)}\n\n可前往发布页手动下载。`, true)
+      const info = classifyError('stage', err)
+      this._failure(info, 'stage')
+      await this._failureDialog(info, { pkgPath })
       return
     }
 
-    const choice = await this._ask(
-      '下载完成',
-      `v${release.version} 已就绪。\n\n立即重启：现在退出并完成更新。\n稍后：下次退出小V时自动完成更新并重新启动。`,
-      ['立即重启', '稍后']
-    )
-    if (choice === 0) app.quit()
-    else this.onProgress('')
+    // Windows：助手尚未启动，真正的动作在 app 退出时（before-quit → prepareForQuit）
+    // macOS/Linux：换包脚本已在暂存时启动，行为与改造前一致（平台差异见文件头）
+    const isWin = target.kind === 'win-nsis'
+    const detail = isWin
+      ? [
+          '立即重启并安装：退出小V，立刻完成安装并重新启动。',
+          '退出时安装：更新已就绪，退出小V 时自动安装并重新启动。',
+          '',
+          '注意：下载阶段可以取消；更新就绪之后（包括选择「退出时安装」）会在退出应用时安装，此时无法取消。',
+          '',
+          `日志：${this.log.logPath}`
+        ].join('\n')
+      : `v${release.version} 已就绪。\n\n立即重启：现在退出并完成更新。\n稍后：下次退出小V时自动完成更新并重新启动。`
+    const post = await this._ask(`v${release.version} 已下载完成`, detail, [
+      '立即重启并安装',
+      '退出时安装'
+    ])
+    // Esc / 关窗 = 最后一项 = 「退出时安装」：不会因为误触而立刻重启
+    if (post === 0) app.quit()
+  }
+
+  /**
+   * 按平台暂存。Windows 只写凭据与脚本，真正的启动推迟到 prepareForQuit()。
+   */
+  async _stage(release, pkgPath, target, asset) {
+    this._transition('STAGE_START')
+    // 每个平台都必须 await：错误要能被 _downloadAndStage 捕获并展示，不能变成未处理的 rejection
+    if (target.kind === 'mac-app') await this._stageMac(pkgPath, target.path)
+    else if (target.kind === 'win-nsis') await this._stageWindows(release, pkgPath, target.path, asset)
+    else this._stageAppImage(pkgPath, target.path)
+    this._transition('STAGE_DONE')
   }
 
   /** macOS：解压 zip → 守护脚本换包（旧包入废纸篓）→ 重启 */
-  async _stageMac(release, zipPath, bundle) {
-    this.onProgress('正在解压…')
+  async _stageMac(zipPath, bundle) {
     const updateDir = path.join(app.getPath('userData'), 'update')
     const extractDir = path.join(updateDir, 'extract')
     await extractZip(zipPath, extractDir)
@@ -217,39 +455,335 @@ export class UpdateService {
     const backup = path.join(os.homedir(), '.Trash', `vllm-pet-${this.getVersion()}-${Date.now()}.app`)
     const scriptPath = path.join(updateDir, 'apply-update.sh')
     fs.writeFileSync(scriptPath, buildApplyScript({ relaunch: 'open' }), { mode: 0o755 })
+    // 平台差异：macOS/Linux 仍是「暂存即启动」（方案 §3.6，本阶段不动）
     this._spawnHelper('/bin/sh', [scriptPath, String(process.pid), bundle, newApp, backup])
+    this.log.append('stage', 'macOS 换包脚本已启动', { fields: `script=${path.basename(scriptPath)}` })
   }
 
-  /** Windows：校验 exe → cmd 守护脚本（等退出 → NSIS /S 静默覆盖 → 启动新版） */
-  _stageWindows(release, setupPath, targetExe) {
-    const fd = fs.openSync(setupPath, 'r')
-    const magic = Buffer.alloc(2)
-    fs.readSync(fd, magic, 0, 2, 0)
-    fs.closeSync(fd)
-    if (magic.toString('latin1') !== 'MZ') throw new Error('安装包损坏（非可执行文件）')
-    const scriptPath = path.join(app.getPath('userData'), 'update', 'apply-update.cmd')
-    fs.writeFileSync(
+  /**
+   * Windows：校验 exe → 生成 VBS 助手脚本 → 探针判定宿主 → 写 pending.json。**不启动助手**。
+   * 这样「稍后/退出时安装」不再留下悬挂进程，取消也永远发生在助手存在之前。
+   */
+  async _stageWindows(release, setupPath, targetExe, asset) {
+    this._assertExecutable(setupPath) // MZ 头兜底校验（成本极低）
+    const updateDir = path.join(app.getPath('userData'), 'update')
+    fs.mkdirSync(updateDir, { recursive: true })
+
+    const now = new Date()
+    const scriptPath = path.join(updateDir, helperScriptName(process.pid, now))
+    const logPath = path.join(updateDir, 'update-helper.log')
+    const resultPath = path.join(updateDir, 'result.json')
+    const waitMaxSec = watchdogSec('VLLM_PET_UPDATE_WAIT_WATCHDOG_MS', HELPER_WAIT_MAX_SEC)
+    const installMaxSec = watchdogSec('VLLM_PET_UPDATE_INSTALL_WATCHDOG_MS', HELPER_INSTALL_MAX_SEC)
+
+    // 脚本正文纯 ASCII、无路径：所有值走命令行参数（规避中文路径按 OEM 代码页读取的整类故障）
+    fs.writeFileSync(scriptPath, buildWindowsHelperScript({ waitMaxSec, installMaxSec }), 'ascii')
+
+    const probeOk = await this._probeScriptHost(updateDir, now)
+    const { host, degraded } = resolveHelperHost({ platform: process.platform, probeOk })
+
+    const pending = {
+      version: release.version,
+      assetName: asset?.name || null,
+      expectedBytes: Number(asset?.size) || 0,
+      pkgPath: setupPath,
+      targetExe,
+      host,
       scriptPath,
-      buildWindowsApplyScript({ pid: process.pid, setupPath, targetExe })
-    )
-    this._spawnHelper('cmd.exe', ['/c', scriptPath], { windowsHide: true })
+      logPath,
+      resultPath,
+      waitMaxSec,
+      installMaxSec,
+      degraded,
+      createdAt: now.toISOString(),
+      attempts: 1
+    }
+    this.log.clearResult() // 上一次的回执不能影响这一次的判定
+    if (!this.log.writePending(pending)) {
+      throw Object.assign(new Error('写入 pending.json 失败'), { code: E.STAGE_FAIL })
+    }
+
+    this._staged = { ...pending, kind: 'win-nsis' }
+    this._commitStarted = false
+    this.log.append('stage', '更新已就绪，等退出时启动助手', {
+      fields: `host=${host} degraded=${degraded} script=${path.basename(scriptPath)} pkg=${path.basename(
+        setupPath
+      )}`
+    })
+    if (degraded) {
+      // 降级路径必须说清代价：安装失败时应用不会自动回来
+      await this._info(
+        '本机的更新助手不可用',
+        '检测到本机无法运行更新脚本（Windows 脚本宿主被策略禁用，或被安全软件拦截）。\n\n' +
+          '本次更新仍会继续，但没有「自动恢复」能力：如果更新失败，小V 不会自动回来，请从开始菜单重新打开。'
+      )
+    }
   }
 
   /** Linux AppImage：守护脚本同目录换文件（.old 备份）→ 重启 */
-  _stageAppImage(release, stagedPath, targetPath) {
+  _stageAppImage(stagedPath, targetPath) {
     fs.chmodSync(stagedPath, 0o755)
     const backup = `${targetPath}.old-${Date.now()}`
     const scriptPath = path.join(app.getPath('userData'), 'update', 'apply-update.sh')
     fs.writeFileSync(scriptPath, buildApplyScript({ relaunch: 'direct' }), { mode: 0o755 })
+    // 平台差异：暂存即启动（方案 §3.6）
     this._spawnHelper('/bin/sh', [scriptPath, String(process.pid), targetPath, stagedPath, backup])
+  }
+
+  /** MZ 头校验：最后一层兜底，防止把明显不是可执行文件的东西交给安装器 */
+  _assertExecutable(file) {
+    const fd = fs.openSync(file, 'r')
+    try {
+      const magic = Buffer.alloc(2)
+      fs.readSync(fd, magic, 0, 2, 0)
+      if (magic.toString('latin1') !== 'MZ') {
+        throw Object.assign(new Error('安装包损坏（文件头不是可执行文件）'), { code: E.VERIFY_MAGIC })
+      }
+    } finally {
+      fs.closeSync(fd)
+    }
+  }
+
+  /**
+   * 宿主可用性探针：真跑一次 wscript 并等 token 文件（而不是猜注册表策略）。
+   * @returns {Promise<boolean>}
+   */
+  async _probeScriptHost(updateDir, now = new Date()) {
+    if (process.platform !== 'win32') return false
+    const probePath = path.join(updateDir, probeScriptName(now))
+    const tokenPath = `${probePath}.ok`
+    try {
+      fs.writeFileSync(probePath, buildProbeScript(), 'ascii')
+      fs.rmSync(tokenPath, { force: true })
+      const child = spawn(wscriptPath(this._systemRoot()), ['//B', '//NoLogo', probePath, tokenPath], {
+        stdio: 'ignore',
+        windowsHide: true
+      })
+      child.on('error', () => {})
+      const ok = await waitForFile(tokenPath, PROBE_TIMEOUT_MS)
+      this.log.append('stage', ok ? '脚本宿主探针通过' : '脚本宿主探针失败', {
+        fields: `probe=${path.basename(probePath)}`
+      })
+      return ok
+    } catch (err) {
+      this.log.append('stage', '脚本宿主探针无法执行', { fields: String(err?.message || err) })
+      return false
+    } finally {
+      // 探针是一次性的，不留垃圾
+      fs.rmSync(probePath, { force: true })
+      fs.rmSync(tokenPath, { force: true })
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 退出前提交（before-quit）
+   * ------------------------------------------------------------------ */
+
+  /**
+   * 应用真正要退出时才启动 Windows 助手。必须有一次性标记：before-quit 可能被多次触发，
+   * 也可能有别的处理器取消了退出（此时助手的 60 秒等待看门狗会超时退出、不安装、只记日志）。
+   * @returns {boolean} 本次是否真的启动了助手
+   */
+  prepareForQuit() {
+    if (this._commitStarted) return false
+    const pending = this._staged
+    if (!pending || pending.kind !== 'win-nsis') return false
+    this._commitStarted = true
+    // 记一次尝试，便于从日志判断「同一个安装包试了几次」
+    try {
+      if (pending.restored) pending.attempts = (Number(pending.attempts) || 1) + 1
+      // 只持久化协议的字段（kind/restored 是进程内的，不写进凭据文件）
+      const { kind, restored, ...persisted } = pending
+      this.log.writePending(persisted)
+    } catch {
+      /* 凭据写失败不影响本次启动 */
+    }
+
+    try {
+      if (pending.host === 'wscript') this._spawnHelperPlan(pending)
+      else this._spawnDirectPlan(pending)
+      this._transition('COMMIT_START')
+      return true
+    } catch (err) {
+      this._commitStarted = false
+      const info = classifyError('stage', err)
+      this.log.append('commit', '启动更新助手失败', { code: E.HELPER_SPAWN_FAIL, fields: info.detail })
+      this._lastFailure = this._failureOf(errorInfo(E.HELPER_SPAWN_FAIL))
+      return false
+    }
+  }
+
+  _spawnHelperPlan(pending) {
+    const plan = spawnPlanFor({
+      host: 'wscript',
+      systemRoot: this._systemRoot(),
+      scriptPath: pending.scriptPath,
+      pid: process.pid,
+      setupPath: pending.pkgPath,
+      targetExe: pending.targetExe,
+      logPath: pending.logPath,
+      resultPath: pending.resultPath,
+      waitMaxSec: pending.waitMaxSec ?? HELPER_WAIT_MAX_SEC,
+      installMaxSec: pending.installMaxSec ?? HELPER_INSTALL_MAX_SEC
+    })
+    const child = spawn(plan.cmd, plan.args, plan.options)
+    this._watchHelper(child, plan, pending)
+    this.log.append('commit', '已启动更新助手，应用准备退出', {
+      fields: `host=${plan.host} script=${path.basename(pending.scriptPath || '')} pid=${child.pid ?? '-'}`
+    })
+    return plan
+  }
+
+  /** 降级：自己拉安装器（无退出码、无看门狗、安装失败时应用不会自动回来） */
+  _spawnDirectPlan(pending) {
+    const plan = spawnPlanFor({ host: 'direct', setupPath: pending.pkgPath })
+    const child = spawn(plan.cmd, plan.args, plan.options)
+    this._watchHelper(child, plan, pending)
+    this.log.append('commit', '已直接启动安装器（降级路径）', {
+      fields: `degraded=script-host-unavailable cmd=${path.basename(plan.cmd)} pid=${child.pid ?? '-'}`
+    })
+    return plan
+  }
+
+  /**
+   * 监听助手进程：spawn 失败（ENOENT/权限）会以 error 事件异步到达。
+   * 此时应用可能已在退出，仍尽力降级为直接拉安装器，并写清日志。
+   */
+  _watchHelper(child, plan, pending) {
+    child.on('error', (err) => {
+      this.log.append('commit', '助手进程启动失败', {
+        code: E.HELPER_SPAWN_FAIL,
+        fields: `${plan.host}/${plan.cmd} ${String(err?.message || err)}`
+      })
+      if (plan.host === 'wscript') {
+        try {
+          const fallback = spawnPlanFor({ host: 'direct', setupPath: pending.pkgPath })
+          const c2 = spawn(fallback.cmd, fallback.args, fallback.options)
+          c2.on('error', () => {})
+          c2.unref()
+          this.log.append('commit', '已降级为直接启动安装器', { fields: `cmd=${fallback.cmd}` })
+        } catch (e) {
+          this.log.append('commit', '降级启动安装器也失败', { fields: String(e?.message || e) })
+        }
+      }
+    })
+    child.on('exit', (code, signal) => {
+      this.log.append('commit', '助手进程已结束', { fields: `code=${code ?? '-'} signal=${signal ?? '-'}` })
+    })
+    child.unref?.()
+  }
+
+  _systemRoot() {
+    return process.env.SystemRoot || process.env.SYSTEMROOT || 'C:\\Windows'
+  }
+
+  /**
+   * 清场：成功安装后删掉安装包、脚本、凭据与回执。
+   * 失败时**不**调用：保留的安装包是用户手动安装的退路。
+   */
+  _cleanupStaged(pending) {
+    const files = [pending?.pkgPath, pending?.scriptPath, this.log.resultPath, this.log.pendingPath]
+    for (const file of files) {
+      if (typeof file !== 'string' || !file) continue
+      try {
+        fs.rmSync(file, { force: true })
+      } catch {
+        /* 删不掉就留给用户/下次启动，不影响判定 */
+      }
+    }
+    this._staged = null
+    this._commitStarted = false
+    if (this.state.phase === PHASE.STAGED || this.state.phase === PHASE.FAILED) this._transition('RESET')
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 状态与日志辅助
+   * ------------------------------------------------------------------ */
+
+  _setState(next) {
+    this.state = next
+    this.onState(this.getState())
+  }
+
+  _transition(event, payload) {
+    this._setState(statusAfter(this.state, event, payload))
+    return this.state
+  }
+
+  /** 进度节流：托盘与面板不该为每一块数据重建一次菜单 */
+  _progress(received, total) {
+    const next = statusAfter(this.state, 'DOWNLOAD_PROGRESS', { received, total })
+    this.state = next
+    const now = Date.now()
+    const pct = next.total > 0 ? (next.received / next.total) * 100 : 0
+    if (
+      now - this._lastEmit >= PROGRESS_MIN_INTERVAL_MS ||
+      Math.abs(pct - this._lastPct) >= PROGRESS_MIN_STEP_PCT
+    ) {
+      this._lastEmit = now
+      this._lastPct = pct
+      this.onState(this.getState())
+    }
+  }
+
+  _failureOf(info) {
+    return {
+      code: info.code,
+      title: info.title,
+      hint: info.hint,
+      retryable: info.retryable,
+      detail: info.detail || null,
+      logPath: this.log.logPath,
+      pkgPath: this._staged?.pkgPath || null
+    }
+  }
+
+  /** 记日志 + 切失败态（自动检查用 silent：只写日志，不弹窗不弹气泡） */
+  _failure(info, phase) {
+    this.log.append(phase, info.title, { code: info.code, fields: info.detail })
+    this._lastFailure = this._failureOf(info)
+    this._transition('FAIL', { errorCode: info.code })
+    return this.state
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 对话框 / 进程
+   * ------------------------------------------------------------------ */
+
+  /** 失败详情：阶段 + 错误码 + 一句人话 + 建议 + 日志（退出码只作诊断字段） */
+  async _failureDialog(info, { pkgPath = null } = {}) {
+    const errPhase = errorInfo(info.code).phase || '-'
+    const lines = [
+      `${info.title}（${info.code}）`,
+      '',
+      `阶段：${errPhase}`,
+      ...(info.detail ? [`诊断：${info.detail}`] : []),
+      `建议：${info.hint}`,
+      ...(pkgPath ? [`保留的安装包：${pkgPath}`] : []),
+      `日志：${this.log.logPath}`
+    ]
+    const buttons = info.retryable ? ['重试', '打开日志文件夹', '关闭'] : ['打开日志文件夹', '关闭']
+    const choice = await this._ask('更新失败', lines.join('\n'), buttons)
+    if (buttons[choice] === '重试') await this.check({ manual: true })
+    else if (buttons[choice] === '打开日志文件夹') shell.showItemInFolder(this.log.logPath)
   }
 
   _spawnHelper(cmd, args, extra = {}) {
     const child = spawn(cmd, args, { detached: true, stdio: 'ignore', ...extra })
+    child.on('error', (err) => {
+      this.log.append('stage', '助手进程启动失败', { fields: String(err?.message || err) })
+    })
     child.unref()
+    return child
   }
 
-  _ask(message, detail, buttons) {
+  /**
+   * @param {string} message 标题
+   * @param {string} detail 正文
+   * @param {string[]} buttons 按钮
+   * @param {{ cancelIndex?: number }} [opts] Esc/关窗对应的按钮（默认最后一项 = 「取消/退出时安装」）
+   */
+  _ask(message, detail, buttons, { cancelIndex = buttons.length - 1 } = {}) {
     return dialog
       .showMessageBox(this.parentWindow() || undefined, {
         type: 'info',
@@ -257,7 +791,7 @@ export class UpdateService {
         detail,
         buttons,
         defaultId: 0,
-        cancelId: buttons.length - 1,
+        cancelId: Math.max(0, Math.min(buttons.length - 1, cancelIndex)),
         noLink: true
       })
       .then((r) => r.response)
@@ -274,4 +808,23 @@ export class UpdateService {
   }
 }
 
-export { releasePageUrl }
+/** 轮询等一个文件出现（探针 token） */
+function waitForFile(file, timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (fs.existsSync(file)) return resolve(true)
+      if (Date.now() >= deadline) return resolve(false)
+      setTimeout(tick, 50)
+    }
+    tick()
+  })
+}
+
+function toNumberOrNull(v) {
+  if (v === null || v === undefined || v === '') return null
+  const n = Number(v)
+  return Number.isFinite(n) ? n : null
+}
+
+export { releasePageUrl, PHASE }

@@ -5,7 +5,7 @@
  *   VLLM_PET_DEV=1    加载 vite dev server（http://localhost:5173/pet.html）
  *   VLLM_PET_SMOKE=1  冒烟模式：临时 userData、隐藏窗口、截图后自动退出
  */
-import { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, powerMonitor } from 'electron'
+import { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, powerMonitor, dialog, shell } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -62,6 +62,10 @@ let store = null
 let poller = null
 let updater = null
 let dragSession = null
+// 每个错误码只弹一次托盘气泡，避免更新循环里反复打扰
+let lastBalloonCode = null
+// 托盘更新项的上一次文案：进度推送时只改数字就不必重建整个菜单（避免托盘闪烁）
+let lastTrayHintKey = null
 
 /* ---------------- 穿透悬停监控 ---------------- */
 /**
@@ -225,12 +229,12 @@ function createTray() {
   rebuildTrayMenu()
 }
 
-function rebuildTrayMenu(progressText = '') {
+function rebuildTrayMenu() {
   if (!tray) return
   const config = store.load()
   const menu = Menu.buildFromTemplate([
     { label: '⚙️ 打开设置', click: () => openSettingsWindow() },
-    { label: progressText || '🔄 检查更新', enabled: !progressText, click: () => updater?.check({ manual: true }) },
+    updateMenuItem(),
     { type: 'separator' },
     {
       label: '窗口置顶',
@@ -255,6 +259,92 @@ function rebuildTrayMenu(progressText = '') {
     { label: '退出', click: () => app.quit() }
   ])
   tray.setContextMenu(menu)
+  const state = updater?.getState?.()
+  if (state?.phase === 'failed' && state.errorCode) {
+    tray.setToolTip(`vLLM Pet · 更新失败（${state.errorCode}）`)
+  } else if (state?.phase === 'staged') {
+    tray.setToolTip(`vLLM Pet · 更新已就绪${state.version ? ` v${state.version}` : ''}`)
+  } else {
+    tray.setToolTip('vLLM Pet · 小V')
+  }
+}
+
+/**
+ * 托盘里的更新项：完全由 updater 的状态对象算出（取代旧的 progressText 旁路），
+ * 所以「检查中 / 下载中 / 已就绪 / 失败」不会各自说一套。
+ */
+function updateMenuItem() {
+  const item = updater?.trayItem?.() || { label: '🔄 检查更新', enabled: false, action: 'none' }
+  if (item.action === 'details') {
+    return { label: item.label, enabled: true, click: () => showUpdateFailure() }
+  }
+  if (item.action === 'check') {
+    return { label: item.label, enabled: true, click: () => updater.check({ manual: true }).catch(() => {}) }
+  }
+  return { label: item.label, enabled: false }
+}
+
+/** 失败详情：原因 + 建议 + 安装包路径 + 日志路径（退出码只作诊断字段） */
+function showUpdateFailure() {
+  const failure = updater?.getLastFailure?.()
+  if (!failure) {
+    updater?.check({ manual: true }).catch(() => {})
+    return
+  }
+  const detail = [
+    failure.detail ? `诊断：${failure.detail}` : null,
+    `建议：${failure.hint}`,
+    failure.pkgPath ? `保留的安装包：${failure.pkgPath}` : null,
+    `日志：${failure.logPath}`
+  ]
+    .filter(Boolean)
+    .join('\n')
+  dialog
+    .showMessageBox(settingsWin || win || undefined, {
+      type: 'warning',
+      message: `更新失败：${failure.title}（${failure.code}）`,
+      detail,
+      buttons: ['打开日志文件夹', '关闭'],
+      noLink: true
+    })
+    .then((r) => {
+      if (r.response === 0 && failure.logPath) shell.showItemInFolder(failure.logPath)
+    })
+    .catch(() => {})
+}
+
+/** 更新状态变化：重建托盘（文案真变才重建）+ 推给设置面板 + 失败时弹一次托盘气泡 */
+function onUpdateState(state) {
+  const item = updater?.trayItem?.()
+  const key = item ? `${item.label}|${item.enabled}` : ''
+  if (key !== lastTrayHintKey) {
+    lastTrayHintKey = key
+    rebuildTrayMenu()
+  }
+  for (const w of [win, settingsWin]) {
+    try {
+      if (w && !w.isDestroyed?.()) w.webContents.send('update:state', state)
+    } catch {
+      /* 窗口正在关闭：忽略 */
+    }
+  }
+  if (state.phase === 'failed' && state.errorCode) {
+    if (state.errorCode !== lastBalloonCode) {
+      lastBalloonCode = state.errorCode
+      try {
+        // Windows 专用；其他平台是 no-op
+        tray?.displayBalloon?.({
+          iconType: 'warning',
+          title: 'vLLM Pet · 更新失败',
+          content: `更新失败（${state.errorCode}），点击托盘菜单查看详情。`
+        })
+      } catch {
+        /* 平台上不支持气泡：托盘菜单项仍能看到失败 */
+      }
+    }
+  } else {
+    lastBalloonCode = null
+  }
 }
 
 function applyAndRefresh() {
@@ -505,13 +595,16 @@ if (!gotLock) {
       })
       poller.start()
       updater = new UpdateService({
-        getAutoCheck: () => store.load().update?.autoCheck !== false,
-        onProgress: (text) => {
-          rebuildTrayMenu(text)
-          tray?.setToolTip(text ? `vLLM Pet · ${text}` : 'vLLM Pet · 小V')
-        },
+        // 自动检查 6 小时节流：读/写 config.update.lastCheckAt
+        getUpdateConfig: () => store.load().update || {},
+        markCheckedAt: (ts) => store.save({ update: { lastCheckAt: ts } }),
+        onState: (state) => onUpdateState(state),
         parentWindow: () => settingsWin || win
       })
+      // 启动恢复：上次装完有没有生效只看版本（失败时保留安装包并把原因带回来）
+      updater.recover()
+      // recover 没有凭据时不会触发状态变化，这里手动刷一次，让托盘项从「不可点」变为可用
+      rebuildTrayMenu()
       updater.scheduleAutoCheck()
       // 锁屏/系统休眠时暂停动画与轮询（省电）；恢复时 poller.start() 立即重新采样
       const setPowerPaused = (paused) => {
@@ -546,6 +639,8 @@ if (!gotLock) {
     if (SMOKE) app.quit()
   })
   app.on('before-quit', () => {
+    // 已暂存的 Windows 更新在这一刻才启动助手（一次性标记在 updater 内部）
+    updater?.prepareForQuit()
     poller?.stop()
     hoverMonitor?.stop()
     endDrag()

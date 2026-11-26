@@ -20,7 +20,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   skin: 'default-robot',
   idleSleepMinutes: 10,
   hoverFade: { ...DEFAULT_HOVER_FADE }, // 鼠标悬停在宠物本体上时淡化（阶段 2 起生效）
-  update: { autoCheck: true },
+  update: { autoCheck: true, lastCheckAt: 0 },
   window: { alwaysOnTop: true, clickThrough: false, scale: 1, opacity: 1, x: null, y: null, allWorkspaces: true }
 })
 
