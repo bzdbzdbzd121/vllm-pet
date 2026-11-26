@@ -79,9 +79,9 @@ test('updater: 失败对话框不自己重跑检查（重试由 check 在守卫�
   assert.doesNotMatch(dialog, /this\.check\(/, '对话框内重试会命中 _checkInFlight 守卫变成空操作')
   assert.match(dialog, /return 'retry'/)
   // check() 的失败对话框必须在 finally（守卫释放）之后
-  const check = methodBody(UPDATER, 'async check(')
-  const finallyIdx = check.indexOf('this._checkInFlight = false')
-  const dialogIdx = check.indexOf('await this._failureDialog(')
+  const once = methodBody(UPDATER, 'async _runCheckOnce(')
+  const finallyIdx = once.indexOf('this._checkInFlight = false')
+  const dialogIdx = once.indexOf('await this._failureDialog(')
   assert.ok(finallyIdx > 0 && dialogIdx > finallyIdx, '对话框必须在释放守卫之后')
 })
 
@@ -93,12 +93,33 @@ test('updater: 路径统一走注入的 UpdateLog（不在别处重算 userDataD
   assert.match(UPDATER, /this\.log\.resultPath/)
 })
 
-test('updater: 安装重试有上限，提权被拒/安装包不在时清凭据', () => {
+test('updater: 提交时写 committedAt（未提交不算失败）', () => {
+  assert.match(methodBody(UPDATER, 'prepareForQuit()'), /pending\.committedAt = new Date\(\)\.toISOString\(\)/)
+})
+
+test('updater: 安装重试有上限，到上限与「重试无意义」走同一收尾', () => {
   assert.match(UPDATER, /MAX_INSTALL_ATTEMPTS = 3/)
-  assert.match(UPDATER, /已达安装重试上限/)
   assert.match(UPDATER, /retryBlockedReason\(pending, decision, fs\.existsSync\)/)
-  assert.match(UPDATER, /this\.log\.clearPending\(\)/)
-  assert.match(UPDATER, /pending\.committedAt = new Date\(\)\.toISOString\(\)/)
+  // A：到上限不能只记日志就 return（会留下 pending + _staged → 检查与安装双断）
+  const commit = methodBody(UPDATER, 'prepareForQuit()')
+  assert.match(commit, /_abandonAutoInstall\(/)
+  const abandon = methodBody(UPDATER, '_abandonAutoInstall(')
+  assert.match(abandon, /clearPending\(\)/)
+  assert.match(abandon, /clearResult\(\)/)
+  assert.match(abandon, /this\._staged = null/)
+  assert.match(abandon, /_transition\('FAIL'/) // 界面不得再显示「退出时安装」
+  // recover 的同一条收尾路径
+  assert.match(methodBody(UPDATER, 'recover()'), /_abandonAutoInstall\(/)
+  // F：'staged' 要切到 STAGED 状态
+  assert.match(methodBody(UPDATER, 'recover()'), /RESTORE_STAGED/)
+})
+
+test('updater: 检查走串行队列（并发请求排队，重试不靠递归/实例标志）', () => {
+  assert.match(UPDATER, /this\._checkQueue\.push\(item\)/)
+  assert.match(UPDATER, /while \(outcome\.retry\)/)
+  const body = methodBody(UPDATER, 'check({')
+  assert.doesNotMatch(body, /this\.check\(/, 'check 不得递归调用自己')
+  assert.doesNotMatch(UPDATER, /return this\.check\(\{ manual: true \}\)/)
 })
 
 test('updater: 对话框的 Esc 落在安全项（稍后 / 退出时安装）', () => {

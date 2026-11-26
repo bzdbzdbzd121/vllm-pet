@@ -108,6 +108,16 @@ function apply(cur, event, p) {
       return { ...cur, phase: PHASE.STAGING }
     case 'STAGE_DONE':
       return cur.phase === PHASE.STAGING ? { ...cur, phase: PHASE.STAGED } : cur
+    case 'RESTORE_STAGED':
+      // 启动恢复：磁盘上已有就绪的更新（pending 未提交）→ 状态直接进 STAGED，托盘/面板才能说真话
+      return {
+        ...cur,
+        phase: PHASE.STAGED,
+        version: p.version ?? cur.version,
+        received: 0,
+        total: 0,
+        errorCode: null
+      }
     case 'COMMIT_START':
       return cur.phase === PHASE.STAGED ? { ...cur, phase: PHASE.COMMITTING } : cur
     case 'FAIL':

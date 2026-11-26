@@ -101,8 +101,8 @@ export function errorInfo(code) {
   if (dynamic) {
     const status = Number(dynamic[2])
     const isCheck = dynamic[1] === 'CHECK'
-    // 5xx 视为服务端临时问题（可重试），4xx 是请求/资源问题（不重试）
-    const retryable = status >= 500
+    // 5xx 视为服务端临时问题（可重试）；408/429 也是可重试的；其余 4xx 是请求/资源问题（不重试）
+    const retryable = status >= 500 || status === 408 || status === 429
     return {
       code,
       phase: isCheck ? 'check' : 'download',
@@ -170,10 +170,12 @@ function resolveCode(phase, err, ctx) {
   // 4) HTTP 状态（限流单独成码，400/500 按状态码拼装）
   const status = httpStatusOf(err, ctx)
   if (phase === 'check' || phase === 'download') {
-    // 只有「确实带了 remaining=0」才算限流：缺头/非法值不能当成 0（否则普通 403 会被误判）
-    if ((status === 403 || status === 429) && isRateLimitExhausted(ctx.rateLimitRemaining)) {
-      return phase === 'check' ? E.CHECK_RATE_LIMIT : `E_DL_HTTP_${status}`
-    }
+    // 429 本身就是限流信号；403 需要证据（remaining=0，或带了 x-ratelimit-reset）。
+    // remaining 缺失/非法值不代表 0，不能据此判限流；但也不能因此把 429 降级成普通错误。
+    const rateLimited =
+      status === 429 ||
+      (status === 403 && (isRateLimitExhausted(ctx.rateLimitRemaining) || hasRateLimitReset(ctx.rateLimitReset)))
+    if (rateLimited) return phase === 'check' ? E.CHECK_RATE_LIMIT : `E_DL_HTTP_${status}`
     if (Number.isFinite(status) && status >= 400) {
       return phase === 'check' ? `E_CHECK_HTTP_${status}` : `E_DL_HTTP_${status}`
     }
@@ -218,6 +220,13 @@ function isRateLimitExhausted(remaining) {
   if (remaining === null || remaining === undefined || remaining === '') return false
   const n = Number(remaining)
   return Number.isFinite(n) && n === 0
+}
+
+/** 带了 x-ratelimit-reset（且是个未来/正常时间戳）就是限流响应的直接证据 */
+function hasRateLimitReset(reset) {
+  if (reset === null || reset === undefined || reset === '') return false
+  const n = Number(reset)
+  return Number.isFinite(n) && n > 0
 }
 
 /** 诊断原文（只在「复制诊断信息」/日志里出现，不进界面正文） */

@@ -60,6 +60,18 @@ test('状态迁移: 无新版/稍后 回到 idle；失败与取消有独立结�
   assert.equal(cancelled.errorCode, null)
 })
 
+test('RESTORE_STAGED: 启动恢复出的「已就绪」要进 staged（不能停在 idle）', () => {
+  const st = statusAfter(createUpdateState(), 'RESTORE_STAGED', { version: '0.3.5' })
+  assert.equal(st.phase, PHASE.STAGED)
+  assert.equal(st.version, '0.3.5')
+  assert.equal(st.canCancel, false)
+  assert.equal(trayItemFor(st).enabled, false)
+  assert.match(trayItemFor(st).label, /退出时安装/)
+  // 已有失败状态时也能恢复到 staged（errorCode 要清掉）
+  const failed = statusAfter(createUpdateState(), 'FAIL', { errorCode: 'E_DL_STALL' })
+  assert.equal(statusAfter(failed, 'RESTORE_STAGED', {}).errorCode, null)
+})
+
 test('canCancel: 只有 downloading 为 true', () => {
   assert.equal(canCancel(createUpdateState()), false)
   const downloading = run([['CHECK_START'], ['CHECK_FOUND', { version: '1.0.0' }], ['DOWNLOAD_START', {}]])

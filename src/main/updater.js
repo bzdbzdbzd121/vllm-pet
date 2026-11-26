@@ -103,6 +103,9 @@ export class UpdateService {
     /** before-quit 可能被多次触发（或某个处理器取消了退出）→ 只允许启动一次助手 */
     this._commitStarted = false
     this._checkInFlight = false
+    /** 检查队列：串行执行，并发请求排队而不是丢弃 */
+    this._checkQueue = []
+    this._checkRunning = false
     this._lastFailure = null
     this._lastEmit = 0
     this._lastPct = 0
@@ -170,6 +173,8 @@ export class UpdateService {
     if (decision.outcome === 'staged') {
       this._staged = { ...pending, kind: 'win-nsis', restored: true }
       this._commitStarted = false
+      // 状态也要切到 STAGED：否则托盘/面板显示「空闲」而磁盘上明明有一个待安装的更新
+      this._transition('RESTORE_STAGED', { version: pending.version })
       this.log.append('recover', '上次更新尚未提交，等下次退出时安装', {
         fields: `version=${pending.version} attempts=${pending.attempts ?? 1}`
       })
@@ -178,42 +183,60 @@ export class UpdateService {
 
     const info = errorInfo(decision.code)
     // 重试策略（保证用户总能退出应用）：
-    //   - 提权被拒 / 安装包已不在 → 重试无意义，清凭据，不再自动重试（安装包保留供手动运行）
-    //   - 其余情况 → 保留凭据，下次退出再试，但总次数受 MAX_INSTALL_ATTEMPTS 限制
-    const retryBlocked = retryBlockedReason(pending, decision, fs.existsSync)
-    // 重试次数用尽时不再提交（prepareForQuit 也会再拦一次），但凭据保留供手动重试
+    //   - 提权被拒 / 安装包已不在 / 重试次数用尽 → 停止自动安装（清凭据、保留安装包、状态可重新检查）
+    //   - 其余情况 → 保留凭据，下次退出再试
+    const blockedReason = retryBlockedReason(pending, decision, fs.existsSync)
     const attemptsExhausted = (Number(pending.attempts) || 1) >= MAX_INSTALL_ATTEMPTS
-    if (retryBlocked) {
-      this.log.append('recover', '自动重试已停止', {
-        code: info.code,
-        fields: `reason=${retryBlocked} pkg=${pending.pkgPath ? path.basename(pending.pkgPath) : '-'}`
+    if (blockedReason || attemptsExhausted) {
+      this._abandonAutoInstall(info, {
+        reason: blockedReason || `已达重试上限 ${MAX_INSTALL_ATTEMPTS} 次`,
+        detail: decision.detail,
+        pkgPath: pending.pkgPath || null
       })
-      this.log.clearPending()
-      this.log.clearResult()
     } else {
       this._staged = { ...pending, kind: 'win-nsis', restored: true }
       this._commitStarted = false
+      this._lastFailure = {
+        code: info.code,
+        title: info.title,
+        hint: info.hint,
+        retryable: info.retryable,
+        detail: decision.detail,
+        logPath: this.log.logPath,
+        pkgPath: pending.pkgPath || null
+      }
+      this._setState(
+        statusAfter(this.state, 'FAIL', { errorCode: info.code, version: pending.version || null })
+      )
     }
+    return { ...decision, ...this._lastFailure }
+  }
 
+  /**
+   * 停止自动安装：清凭据与回执、保留安装包、状态切成失败并说明原因。
+   * 效果：托盘不再说「退出时会安装」，`check()` 也不再因 `_staged` 早退（用户能重新检查）。
+   */
+  _abandonAutoInstall(info, { reason, detail = null, pkgPath = null } = {}) {
+    const keptPkg = pkgPath || this._staged?.pkgPath || null
+    this.log.append('install', '停止自动安装', {
+      code: info.code,
+      fields: `reason=${reason}${keptPkg ? ` pkg=${path.basename(keptPkg)}` : ''}`
+    })
+    this.log.clearPending()
+    this.log.clearResult()
+    this._staged = null
+    this._commitStarted = false
     this._lastFailure = {
       code: info.code,
       title: info.title,
       hint: info.hint,
-      retryable: info.retryable && !retryBlocked,
-      detail: [
-        decision.detail,
-        retryBlocked ? `自动重试已停止（${retryBlocked}）` : null,
-        !retryBlocked && attemptsExhausted ? `自动重试已用尽（${MAX_INSTALL_ATTEMPTS} 次）` : null
-      ]
-        .filter(Boolean)
-        .join(' | '),
+      retryable: false,
+      detail: [detail, `自动重试已停止（${reason}）`].filter(Boolean).join(' | '),
       logPath: this.log.logPath,
-      pkgPath: pending.pkgPath || null
+      pkgPath: keptPkg
     }
-    this._setState(
-      statusAfter(this.state, 'FAIL', { errorCode: info.code, version: pending.version || null })
-    )
-    return { ...decision, ...this._lastFailure }
+    this._transition('FAIL', { errorCode: info.code })
+    return this._lastFailure
   }
 
   /* ------------------------------------------------------------------ *
@@ -221,11 +244,52 @@ export class UpdateService {
    * ------------------------------------------------------------------ */
 
   /**
+   * 检查更新（入口）。
+   *
+   * 并发语义：串行队列——运行中的检查不被丢弃，新请求排队（相同 manual 的重复请求合并）。
+   * 失败对话框里的「重试」在**队列位内循环**重跑（不是递归调 check，也不是一个会被
+   * 并发请求顶掉的实例标志），所以「重试」在任何时序下都不会静默丢失。
+   *
    * @param {{ manual?: boolean }} [opts] manual=true 时反馈所有结果（含「已是最新」与失败原因）
    * @returns {Promise<{ hasUpdate: boolean, phase: string, version?: string|null, errorCode?: string|null }>}
    */
-  async check({ manual = false } = {}) {
-    if (this._checkInFlight) return { hasUpdate: false, phase: this.state.phase }
+  check({ manual = false } = {}) {
+    const queued = this._checkQueue.find((item) => item.manual === manual)
+    if (queued) return queued.promise
+    const item = createCheckItem(manual)
+    this._checkQueue.push(item)
+    void this._drainChecks()
+    return item.promise
+  }
+
+  /** 队列消费：一次只跑一个检查位；每个位内用 do/while 跑完它的重试 */
+  async _drainChecks() {
+    if (this._checkRunning) return
+    this._checkRunning = true
+    try {
+      while (this._checkQueue.length > 0) {
+        const item = this._checkQueue.shift()
+        let outcome = { hasUpdate: false }
+        try {
+          do {
+            outcome = await this._runCheckOnce(item.manual)
+          } while (outcome.retry)
+        } catch (err) {
+          // 队列不能因为一次意外异常而卡住（否则后续检查的 promise 永不 resolve）
+          this.log.append('check', '检查流程异常结束', { fields: String(err?.message || err) })
+          outcome = { hasUpdate: false }
+        }
+        item.resolve({ ...outcome, retry: undefined, phase: this.state.phase })
+      }
+    } finally {
+      this._checkRunning = false
+      // 极端时序（while 结束时刚好入队）不漏跑
+      if (this._checkQueue.length > 0) void this._drainChecks()
+    }
+  }
+
+  /** 跑一次完整检查；返回 { ...result, retry }，retry=true 表示用户点了「重试」 */
+  async _runCheckOnce(manual) {
     if (this._staged) {
       // 已就绪：再检查一次只会把用户绕晕（且阶段 1 不提供撤销）
       if (manual) {
@@ -294,12 +358,10 @@ export class UpdateService {
       const action = await this._failureDialog(failureInfo)
       if (action === 'retry') this._retryRequested = true
     }
-    // 下载/暂存阶段的失败对话框在守卫内弹出，它们同样把重试请求推迟到这里
-    if (this._retryRequested) {
-      this._retryRequested = false
-      return this.check({ manual: true })
-    }
-    return { ...result, phase: this.state.phase }
+    // 下载/暂存阶段的失败对话框在守卫内弹出，它们同样把重试请求登记在这里
+    const retry = this._retryRequested
+    this._retryRequested = false
+    return { ...result, retry }
   }
 
   /** 对话框 + 分发到下载流程（检查阶段之外的部分不该长在 check 里） */
@@ -646,12 +708,14 @@ export class UpdateService {
     if (!pending || pending.kind !== 'win-nsis') return false
 
     // 重试上限：安装连续失败时不能每次退出都把用户拉回来（否则「退不掉应用」）。
-    // 到了上限就不提交，凭据留着（供后续「重试安装」/手动安装），应用可以安静地退出。
+    // 到上限就走与 retryBlocked 相同的收尾：清凭据、保留安装包、状态不再显示「退出时安装」，
+    // 这样下一次启动既不会自动安装，`check()` 也能重新检查（不会卡在「更新已就绪」）。
     const attempts = Number(pending.attempts) || 1
     if (pending.restored && attempts >= MAX_INSTALL_ATTEMPTS) {
-      this.log.append('commit', '已达安装重试上限，本次退出不再自动安装', {
-        code: E.INSTALL_NOT_APPLIED,
-        fields: `attempts=${attempts} max=${MAX_INSTALL_ATTEMPTS}`
+      this._abandonAutoInstall(errorInfo(E.INSTALL_NOT_APPLIED), {
+        reason: `已达重试上限 ${MAX_INSTALL_ATTEMPTS} 次`,
+        detail: `attempts=${attempts}`,
+        pkgPath: pending.pkgPath || null
       })
       return false
     }
@@ -895,6 +959,15 @@ function retryBlockedReason(pending, decision, existsSync) {
   if (!pending?.pkgPath) return '安装包路径缺失'
   if (!existsSync(pending.pkgPath)) return '安装包不存在'
   return null
+}
+
+/** 检查队列项：promise 交回调用方，resolve 由队列消费方调用 */
+function createCheckItem(manual) {
+  const item = { manual, promise: null, resolve: null }
+  item.promise = new Promise((resolve) => {
+    item.resolve = resolve
+  })
+  return item
 }
 
 /** 轮询等一个文件出现（探针 token） */

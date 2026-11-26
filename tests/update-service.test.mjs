@@ -71,6 +71,21 @@ function failWith(message, code) {
   }
 }
 
+/** 造一个 GitHub Release 的 fetch 响应（只需要 updater 用到的四个字段） */
+function jsonResponse({ version = '0.3.4', assets = [], body = '', htmlUrl = 'https://example.com/r' } = {}) {
+  return {
+    ok: true,
+    status: 200,
+    headers: { get: () => null },
+    json: async () => ({
+      tag_name: `v${version}`,
+      body,
+      html_url: htmlUrl,
+      assets: assets.map((a) => ({ name: a.name, browser_download_url: a.url, size: a.size || 1 }))
+    })
+  }
+}
+
 /* ------------------------------------------------------------------ *
  * 阻塞 1：失败对话框期间守卫必须先释放，点「重试」要真的再检查一次
  * ------------------------------------------------------------------ */
@@ -104,6 +119,38 @@ test('失败对话框点「关闭」不再重试（只发一次请求）', async
   dialogResponses = [2]
   await svc.check({ manual: true })
   assert.equal(fetchCalls, 1)
+})
+
+test('D：对话框期间有并发检查时，「重试」也不会被顶掉（串行队列跑满 3 次）', async () => {
+  const { svc } = makeService()
+  let fetchCalls = 0
+  stub.net.fetch = async () => {
+    fetchCalls += 1
+    if (fetchCalls === 1) throw Object.assign(new Error('boom'), { code: 'ENOTFOUND' })
+    return jsonResponse({ version: '0.3.4' }) // 无新版 → 平静结束
+  }
+
+  let concurrent = null
+  let firstDialog = true
+  const original = stub.dialog.showMessageBox
+  stub.dialog.showMessageBox = async (_win, opts) => {
+    dialogs.push(opts)
+    if (firstDialog) {
+      firstDialog = false
+      // 失败对话框还开着的时候来一次并发检查（旧实现会让它跟随后的重试互相顶掉）
+      concurrent = svc.check({ manual: true })
+      return { response: 0 } // 「重试」
+    }
+    return { response: opts.buttons.length - 1 }
+  }
+  try {
+    await svc.check({ manual: true })
+    await concurrent
+  } finally {
+    stub.dialog.showMessageBox = original
+  }
+
+  assert.equal(fetchCalls, 3, '初始 + 重试 + 并发检查，三次都不能丢')
 })
 
 /* ------------------------------------------------------------------ *
@@ -194,7 +241,7 @@ test('下载失败 503 → E_DL_HTTP_503，且点「重试」会登记重试请�
  * 重要 3 + 建议 10：安装重试策略
  * ------------------------------------------------------------------ */
 
-test('建议 10：有凭据但未提交（committedAt 缺失）→ 启动不判失败，退出时才提交', async () => {
+test('建议 10 / F：有凭据但未提交 → 状态进 staged（不是 idle），退出时才提交', async () => {
   const dir = tmpDir()
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
@@ -206,7 +253,11 @@ test('建议 10：有凭据但未提交（committedAt 缺失）→ 启动不判�
 
   const decision = svc.recover()
   assert.equal(decision.outcome, 'staged')
-  assert.equal(svc.getState().phase, 'idle', '未提交不算失败，不应进入 failed 态')
+  // F：已就绪必须体现在状态上，否则托盘/面板会显示「空闲」而磁盘上明明有待安装的更新
+  assert.equal(svc.getState().phase, 'staged')
+  assert.equal(svc.getState().version, '9.9.9')
+  assert.equal(svc.getState().errorCode, null)
+  assert.match(svc.trayItem().label, /退出时安装/)
 
   assert.equal(svc.prepareForQuit(), true, '下次退出才真正提交')
   const pending = readPending(dir)
@@ -233,7 +284,7 @@ test('重要 3：安装未生效（退出码 0）保留凭据，下次退出再�
   assert.equal(svc.prepareForQuit(), true, '还有重试余量 → 下次退出再试')
 })
 
-test('重要 3：达到重试上限后退出时不再提交安装（保证用户退得掉）', async () => {
+test('重要 3 / A：达到重试上限 → 清凭据并停止自动安装，下次启动能重新检查', async () => {
   const dir = tmpDir()
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
@@ -245,10 +296,58 @@ test('重要 3：达到重试上限后退出时不再提交安装（保证用户
   writeJson(dir, 'result.json', { helper: 'ok', installerExit: 0, relaunch: 'ok' })
   const { svc } = makeService({ userDataDir: dir })
 
-  assert.equal(svc.recover().code, 'E_INSTALL_NOT_APPLIED')
-  assert.equal(svc.prepareForQuit(), false, '到上限：不提交、不再拉起安装')
-  const log = fs.readFileSync(svc.log.logPath, 'utf8')
-  assert.match(log, /已达安装重试上限/)
+  const decision = svc.recover()
+  assert.equal(decision.code, 'E_INSTALL_NOT_APPLIED')
+  assert.equal(decision.retryable, false, '已停止自动安装 → 不再提供重试')
+  assert.match(decision.detail, /自动重试已停止/)
+  assert.match(decision.detail, /已达重试上限/)
+
+  // A 的收尾：清凭据/回执，保留安装包（供手动安装）
+  assert.equal(fs.existsSync(path.join(dir, 'update', 'pending.json')), false)
+  assert.equal(fs.existsSync(path.join(dir, 'update', 'result.json')), false)
+  assert.equal(decision.pkgPath, '/bin/true')
+
+  // 界面不再说「退出时会安装」：state 是 failed，不是 staged
+  assert.equal(svc.getState().phase, 'failed')
+  assert.doesNotMatch(svc.trayItem().label, /退出时安装/)
+  assert.equal(svc.prepareForQuit(), false, '退出时不再提交安装')
+
+  // check() 不再被 _staged 早退：真的又发了一次请求（且不弹「更新已就绪」）
+  let fetchCalls = 0
+  stub.net.fetch = async () => {
+    fetchCalls += 1
+    return jsonResponse({ version: '0.3.4' })
+  }
+  const result = await svc.check({ manual: true })
+  assert.equal(fetchCalls, 1, '必须真的去检查更新，而不是早退')
+  assert.equal(result.hasUpdate, false)
+  assert.equal(
+    dialogs.some((d) => /更新已就绪/.test(String(d.message))),
+    false,
+    '停止自动安装后不得再提示「更新已就绪」'
+  )
+})
+
+test('A：进程内到上限时 prepareForQuit 也要收尾（清凭据 + 状态不再是 staged）', async () => {
+  const dir = tmpDir()
+  const { svc } = makeService({ userDataDir: dir })
+  // 让 _staged 指向一个真实的包，再把 attempts 顶到上限
+  svc._staged = {
+    kind: 'win-nsis',
+    restored: true,
+    host: 'direct',
+    version: '9.9.9',
+    pkgPath: '/bin/true',
+    attempts: 3
+  }
+  svc._transition('RESTORE_STAGED', { version: '9.9.9' })
+  writeJson(dir, 'pending.json', { version: '9.9.9', pkgPath: '/bin/true', host: 'direct', attempts: 3 })
+
+  assert.equal(svc.prepareForQuit(), false)
+  assert.equal(svc._staged, null)
+  assert.equal(fs.existsSync(path.join(dir, 'update', 'pending.json')), false)
+  assert.equal(svc.getState().phase, 'failed')
+  assert.match(svc.getLastFailure().detail, /自动重试已停止/)
 })
 
 test('重要 3：提权被拒 → 清凭据停止自动重试，安装包保留', async () => {

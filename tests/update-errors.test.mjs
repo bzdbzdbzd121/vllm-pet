@@ -95,6 +95,28 @@ test('classifyError: 缺 x-ratelimit-remaining 的 403 不得当成限流（null
   )
 })
 
+test('classifyError: 429 恒为限流；403 带 x-ratelimit-reset 也算限流（可重试）', () => {
+  // 429 本身即限流信号，不需要任何头部
+  const info429 = classifyError('check', new Error('HTTP 429'), { httpStatus: 429 })
+  assert.equal(info429.code, 'E_CHECK_RATE_LIMIT')
+  assert.equal(info429.retryable, true)
+
+  // 403 + reset 头（remaining 缺失）仍判限流，并给出恢复时间
+  const info403 = classifyError('check', new Error('HTTP 403'), {
+    httpStatus: 403,
+    rateLimitReset: 1_800_000_000,
+    now: 1_800_000_000_000 - 3 * 60 * 1000
+  })
+  assert.equal(info403.code, 'E_CHECK_RATE_LIMIT')
+  assert.equal(info403.retryable, true)
+  assert.match(info403.hint, /3 分钟/)
+
+  // 下载阶段的 429 也要可重试（不能被当成不可重试的普通 4xx）
+  const dl429 = errorInfo('E_DL_HTTP_429')
+  assert.equal(dl429.retryable, true)
+  assert.equal(classifyError('download', new Error('HTTP 429'), { httpStatus: 429 }).code, 'E_DL_HTTP_429')
+})
+
 test('classifyError: stage 阶段兜底为 E_STAGE_FAIL（E_STAGE_FAIL 必须打得出）', () => {
   assert.equal(classifyError('stage', new Error('写入 pending.json 失败')).code, 'E_STAGE_FAIL')
   assert.equal(classifyError('stage', null).code, 'E_STAGE_FAIL')

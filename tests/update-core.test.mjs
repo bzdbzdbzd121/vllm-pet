@@ -100,7 +100,7 @@ test('buildApplyScript(direct): AppImage 模式直接执行且不去隔离', () 
 const VBS = buildWindowsHelperScript({ waitMaxSec: 60, installMaxSec: 600 })
 
 test('buildWindowsHelperScript: 顺序为「等退出 → 跑安装器 → 无条件拉起 → 写结果」', () => {
-  const wait = VBS.indexOf('appGone = WaitProcessExit(appPid, waitMaxSec)')
+  const wait = VBS.indexOf('waitState = WaitProcessExit(appPid, waitMaxSec)')
   const install = VBS.indexOf('RunInstaller argSetup, installMaxSec, rc, timedOut')
   const relaunch = VBS.indexOf('If RunTarget(gTargetPath) Then')
   const write = VBS.indexOf('WriteResult helperState, rc, relaunched')
@@ -132,29 +132,54 @@ test('buildWindowsHelperScript: 等旧进程用 WMI 且按进程号 + 映像名�
   assert.match(VBS, /E_HELPER_APP_STILL_RUNNING/) // 超时记码
 })
 
-test('buildWindowsHelperScript: 只有确认进程不存在才返回 true（WMI 坏了不得假设已退出）', () => {
+test('buildWindowsHelperScript: 只有「观测到已退出」才安装；三态语义齐备', () => {
   const block = /Function WaitProcessExit[\s\S]*?\nEnd Function/.exec(VBS)[0]
   assert.ok(block, '找不到 WaitProcessExit')
 
-  // 1) 作用域初值必须是 False，且出现在 WMI 调用之前
-  const initIdx = block.indexOf('WaitProcessExit = False')
+  // 1) 初值必须是 unknown（绝不默认“已退出”），且出现在 WMI 调用之前
+  const initIdx = block.indexOf('WaitProcessExit = "unknown"')
   const wmiIdx = block.indexOf('Set wmi = GetObject')
-  assert.ok(initIdx >= 0 && initIdx < wmiIdx, '初值必须是 False')
+  assert.ok(initIdx >= 0 && initIdx < wmiIdx, '初值必须是 unknown')
 
-  // 2) 全函数只有一处置 True，且同时要求「查询成功」+「进程不在」
-  assert.equal((block.match(/WaitProcessExit = True/g) || []).length, 1)
-  assert.match(block, /If queryOk And Not alive Then[\s\S]{0,80}WaitProcessExit = True/)
+  // 2) 只有“查询成功 + 进程不在”那一处返回 gone
+  assert.equal((block.match(/WaitProcessExit = "gone"/g) || []).length, 1)
+  assert.match(block, /observed = observed \+ 1[\s\S]{0,220}If Not alive Then[\s\S]{0,80}WaitProcessExit = "gone"/)
 
-  // 3) WMI 不可用分支：只记日志 + 返回，绝不置 True
+  // 3) WMI 不可用：只记日志 + 退出，保持 unknown
   const unavailable = /If Err\.Number <> 0 Then[\s\S]*?End If/.exec(block)[0]
   assert.match(unavailable, /E_HELPER_WMI_UNAVAILABLE/)
   assert.match(unavailable, /Exit Function/)
-  assert.doesNotMatch(unavailable, /WaitProcessExit = True/)
+  assert.doesNotMatch(unavailable, /WaitProcessExit = "gone"/)
 
-  // 4) 查询抛错：计数、继续等，不当成已退出
-  assert.match(block, /queryErrors = queryErrors \+ 1/)
+  // 4) 查询抛错：计入 failed、继续等；全失败时记 QUERY_FAIL 并保持 unknown；
+  //    有成功查询且进程一直在 → running（而不是 unknown）
+  assert.match(block, /failed = failed \+ 1/)
   assert.match(block, /E_HELPER_WMI_QUERY_FAIL/)
-  assert.match(block, /If queryOk And Not alive Then/) // 查询失败时 alive 仍为 False，但 queryOk=False → 不返回 True
+  assert.match(block, /If observed > 0 Then[\s\S]{0,80}WaitProcessExit = "running"/)
+  assert.doesNotMatch(block, /WaitProcessExit = (True|False)/, '不再是布尔返回')
+})
+
+test('buildWindowsHelperScript: 「确认仍在运行」不安装；「无法确认」继续安装并照常拉起', () => {
+  // 分支 1：确认仍在运行 → 记 E_HELPER_APP_STILL_RUNNING + 写 app-still-running + 退出，不装
+  const runningBranch = /If waitState = "running" Then[\s\S]*?\nEnd If/.exec(VBS)[0]
+  assert.match(runningBranch, /E_HELPER_APP_STILL_RUNNING/)
+  assert.match(runningBranch, /WriteResult "app-still-running", "null", "skipped"/)
+  assert.match(runningBranch, /WScript\.Quit 2/)
+
+  // 分支 2：无法确认（WMI 不可用）→ 只记日志，不退出、不写 app-still-running，继续跑安装器
+  const unknownBranch = /If waitState = "unknown" Then[\s\S]*?\nEnd If/.exec(VBS)[0]
+  assert.match(unknownBranch, /E_HELPER_WMI_UNAVAILABLE/)
+  assert.doesNotMatch(unknownBranch, /WScript\.Quit/)
+  assert.doesNotMatch(unknownBranch, /WriteResult/)
+
+  // app-still-running 只能由「确认仍在运行」产生（旧的 WMI 坏掉也会误报）
+  assert.equal((VBS.match(/WriteResult "app-still-running"/g) || []).length, 1)
+
+  // 「无法确认」仍要走到安装器与拉起（单实例锁兜底重复）
+  const unknownIdx = VBS.indexOf('If waitState = "unknown" Then')
+  const installIdx = VBS.indexOf('RunInstaller argSetup, installMaxSec, rc, timedOut')
+  const relaunchIdx = VBS.indexOf('If RunTarget(gTargetPath) Then')
+  assert.ok(unknownIdx < installIdx && installIdx < relaunchIdx)
 })
 
 test('buildWindowsHelperScript: 助手日志不写绝对路径（中文用户名下不乱码）', () => {
