@@ -168,10 +168,10 @@ function resolveCode(phase, err, ctx) {
   }
 
   // 4) HTTP 状态（限流单独成码，400/500 按状态码拼装）
-  const status = Number(ctx.httpStatus ?? err?.status ?? err?.statusCode)
-  const rateLimited = Number(ctx.rateLimitRemaining) === 0 || Number(ctx.rateLimitReset) > 0
+  const status = httpStatusOf(err, ctx)
   if (phase === 'check' || phase === 'download') {
-    if ((status === 403 || status === 429) && rateLimited) {
+    // 只有「确实带了 remaining=0」才算限流：缺头/非法值不能当成 0（否则普通 403 会被误判）
+    if ((status === 403 || status === 429) && isRateLimitExhausted(ctx.rateLimitRemaining)) {
       return phase === 'check' ? E.CHECK_RATE_LIMIT : `E_DL_HTTP_${status}`
     }
     if (Number.isFinite(status) && status >= 400) {
@@ -191,15 +191,40 @@ function resolveCode(phase, err, ctx) {
     return E.UNKNOWN
   }
 
-  // 7) 兜底
+  // 7) 兜底：验证/暂存阶段都有专属码，其余才落到未知
   if (phase === 'verify') return E.VERIFY_MAGIC
+  if (phase === 'stage' || phase === 'staging') return E.STAGE_FAIL
   return E.UNKNOWN
+}
+
+/**
+ * 从上下文/错误对象里取出 HTTP 状态码。
+ * 下载层（阶段 2）会直接带 `err.status`；现在的 downloadFile 只把状态码写进消息，
+ * 所以这里兼容从 `HTTP 404` 这类文本里提取，避免 `E_DL_HTTP_*` 永远不可达。
+ */
+export function httpStatusOf(err, ctx = {}) {
+  const candidates = [ctx?.httpStatus, err?.status, err?.statusCode, err?.response?.status]
+  for (const raw of candidates) {
+    if (raw === null || raw === undefined || raw === '') continue
+    const n = Number(raw)
+    if (Number.isFinite(n) && n >= 100 && n <= 599) return n
+  }
+  const m = /HTTP\s+(\d{3})/i.exec(String(err?.message || ''))
+  return m ? Number(m[1]) : NaN
+}
+
+/** 只有「该头存在且可解析为 0」才算配额用尽；缺头/非法值一律不算 */
+function isRateLimitExhausted(remaining) {
+  if (remaining === null || remaining === undefined || remaining === '') return false
+  const n = Number(remaining)
+  return Number.isFinite(n) && n === 0
 }
 
 /** 诊断原文（只在「复制诊断信息」/日志里出现，不进界面正文） */
 function buildDetail(err, ctx) {
   const parts = []
-  if (Number.isFinite(Number(ctx.httpStatus))) parts.push(`HTTP ${ctx.httpStatus}`)
+  const status = httpStatusOf(err, ctx)
+  if (Number.isFinite(status)) parts.push(`HTTP ${status}`)
   if (Number.isFinite(Number(ctx.expectedBytes))) parts.push(`expect=${ctx.expectedBytes}`)
   if (Number.isFinite(Number(ctx.received))) parts.push(`received=${ctx.received}`)
   if (Number.isFinite(Number(ctx.rateLimitReset)) && Number(ctx.rateLimitReset) > 0) {

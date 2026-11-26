@@ -132,6 +132,41 @@ test('buildWindowsHelperScript: 等旧进程用 WMI 且按进程号 + 映像名�
   assert.match(VBS, /E_HELPER_APP_STILL_RUNNING/) // 超时记码
 })
 
+test('buildWindowsHelperScript: 只有确认进程不存在才返回 true（WMI 坏了不得假设已退出）', () => {
+  const block = /Function WaitProcessExit[\s\S]*?\nEnd Function/.exec(VBS)[0]
+  assert.ok(block, '找不到 WaitProcessExit')
+
+  // 1) 作用域初值必须是 False，且出现在 WMI 调用之前
+  const initIdx = block.indexOf('WaitProcessExit = False')
+  const wmiIdx = block.indexOf('Set wmi = GetObject')
+  assert.ok(initIdx >= 0 && initIdx < wmiIdx, '初值必须是 False')
+
+  // 2) 全函数只有一处置 True，且同时要求「查询成功」+「进程不在」
+  assert.equal((block.match(/WaitProcessExit = True/g) || []).length, 1)
+  assert.match(block, /If queryOk And Not alive Then[\s\S]{0,80}WaitProcessExit = True/)
+
+  // 3) WMI 不可用分支：只记日志 + 返回，绝不置 True
+  const unavailable = /If Err\.Number <> 0 Then[\s\S]*?End If/.exec(block)[0]
+  assert.match(unavailable, /E_HELPER_WMI_UNAVAILABLE/)
+  assert.match(unavailable, /Exit Function/)
+  assert.doesNotMatch(unavailable, /WaitProcessExit = True/)
+
+  // 4) 查询抛错：计数、继续等，不当成已退出
+  assert.match(block, /queryErrors = queryErrors \+ 1/)
+  assert.match(block, /E_HELPER_WMI_QUERY_FAIL/)
+  assert.match(block, /If queryOk And Not alive Then/) // 查询失败时 alive 仍为 False，但 queryOk=False → 不返回 True
+})
+
+test('buildWindowsHelperScript: 助手日志不写绝对路径（中文用户名下不乱码）', () => {
+  const logLines = VBS.split('\r\n').filter((l) => /LogLine\s+"/.test(l))
+  assert.ok(logLines.length > 0)
+  for (const line of logLines) {
+    // 助手日志是纯 ASCII；路径一律走命令行参数，不能拼进日志内容
+    assert.doesNotMatch(line, /gTargetPath|gLogPath|gResultPath|argSetup|argTarget|argLog|argResult/)
+  }
+  assert.doesNotMatch(VBS, /E_RELAUNCH_FAIL target=/, '失败标记不得附带路径')
+})
+
 test('buildWindowsHelperScript: 安装器参数与结果文件契约', () => {
   assert.match(VBS, /\/S --updated --force-run/)
   assert.match(VBS, /"helper"/) // 写结果文件（键名在内层引号里）

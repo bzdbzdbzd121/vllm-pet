@@ -55,6 +55,8 @@ const PROBE_TIMEOUT_MS = 2000
 const HELPER_WAIT_MAX_SEC = 60
 /** 安装看门狗（辅助式静默安装的实测上限远小于此） */
 const HELPER_INSTALL_MAX_SEC = 600
+/** 自动重试安装的总次数上限（含首次）：超过就不再在退出时提交，保证用户能退出应用 */
+const MAX_INSTALL_ATTEMPTS = 3
 /** 进度推送节流：≥250 ms 或 ≥1% 变化才推一次（否则托盘与面板会每块数据闪一下） */
 const PROGRESS_MIN_INTERVAL_MS = 250
 const PROGRESS_MIN_STEP_PCT = 1
@@ -104,6 +106,8 @@ export class UpdateService {
     this._lastFailure = null
     this._lastEmit = 0
     this._lastPct = 0
+    /** 用户点了「重试」：登记到当前流程退出后（守卫已释放）再真的重跑一次 */
+    this._retryRequested = false
   }
 
   /** 当前状态快照（单一事实来源，供托盘/面板/IPC 读取） */
@@ -162,16 +166,47 @@ export class UpdateService {
       return decision
     }
 
+    // 未提交（用户选了「退出时安装」但一直没退出，或被强制结束）→ 不是失败，继续等下次退出
+    if (decision.outcome === 'staged') {
+      this._staged = { ...pending, kind: 'win-nsis', restored: true }
+      this._commitStarted = false
+      this.log.append('recover', '上次更新尚未提交，等下次退出时安装', {
+        fields: `version=${pending.version} attempts=${pending.attempts ?? 1}`
+      })
+      return decision
+    }
+
     const info = errorInfo(decision.code)
-    // 保留安装包与凭据：用户可能需要「重试安装」或手动运行；下次退出时会再试一次
-    this._staged = { ...pending, kind: 'win-nsis', restored: true }
-    this._commitStarted = false
+    // 重试策略（保证用户总能退出应用）：
+    //   - 提权被拒 / 安装包已不在 → 重试无意义，清凭据，不再自动重试（安装包保留供手动运行）
+    //   - 其余情况 → 保留凭据，下次退出再试，但总次数受 MAX_INSTALL_ATTEMPTS 限制
+    const retryBlocked = retryBlockedReason(pending, decision, fs.existsSync)
+    // 重试次数用尽时不再提交（prepareForQuit 也会再拦一次），但凭据保留供手动重试
+    const attemptsExhausted = (Number(pending.attempts) || 1) >= MAX_INSTALL_ATTEMPTS
+    if (retryBlocked) {
+      this.log.append('recover', '自动重试已停止', {
+        code: info.code,
+        fields: `reason=${retryBlocked} pkg=${pending.pkgPath ? path.basename(pending.pkgPath) : '-'}`
+      })
+      this.log.clearPending()
+      this.log.clearResult()
+    } else {
+      this._staged = { ...pending, kind: 'win-nsis', restored: true }
+      this._commitStarted = false
+    }
+
     this._lastFailure = {
       code: info.code,
       title: info.title,
       hint: info.hint,
-      retryable: info.retryable,
-      detail: decision.detail,
+      retryable: info.retryable && !retryBlocked,
+      detail: [
+        decision.detail,
+        retryBlocked ? `自动重试已停止（${retryBlocked}）` : null,
+        !retryBlocked && attemptsExhausted ? `自动重试已用尽（${MAX_INSTALL_ATTEMPTS} 次）` : null
+      ]
+        .filter(Boolean)
+        .join(' | '),
       logPath: this.log.logPath,
       pkgPath: pending.pkgPath || null
     }
@@ -215,41 +250,56 @@ export class UpdateService {
     this._checkInFlight = true
     this._transition('CHECK_START')
     this.log.append('check', manual ? '手动检查更新' : '自动检查更新')
+
+    let result
+    let failureInfo = null
     try {
       // 只有「拿版本信息」这一步的错误算检查阶段；下载/暂存有自己的分类
-      let release = null
-      try {
-        release = await this._fetchLatest()
-      } catch (err) {
-        const info = classifyError('check', err, err?._ctx || {})
-        this.log.append('check', info.title, { code: info.code, fields: info.detail })
-        this._lastFailure = this._failureOf(info)
-        // 打扰边界：自动检查失败只写日志（不弹窗、不弹气泡、不切失败态）
-        if (manual) {
-          this._transition('FAIL', { errorCode: info.code })
-          await this._failureDialog(info)
-        } else {
-          this._transition('RESET')
-        }
-        return { hasUpdate: false, phase: this.state.phase, errorCode: info.code }
-      }
-
+      const release = await this._fetchLatest()
       const current = this.getVersion()
       if (!isNewerVersion(release.version, current)) {
         this._transition('CHECK_NONE')
         this.log.append('check', '已是最新版本', { fields: `version=${current}` })
         if (manual) await this._info('已是最新', `当前版本 v${current} 已是最新版本。`)
-        return { hasUpdate: false, phase: this.state.phase }
+        result = { hasUpdate: false }
+      } else {
+        this._transition('CHECK_FOUND', { version: release.version })
+        this.log.append('check', '发现新版本', {
+          fields: `current=${current} latest=${release.version}`
+        })
+        await this._promptAndRun(release, current)
+        result = { hasUpdate: true, version: release.version }
       }
-
-      this._transition('CHECK_FOUND', { version: release.version })
-      this.log.append('check', '发现新版本', { fields: `current=${current} latest=${release.version}` })
-      await this._promptAndRun(release, current)
-      return { hasUpdate: true, phase: this.state.phase, version: release.version }
+    } catch (err) {
+      const info = classifyError('check', err, err?._ctx || {})
+      this.log.append('check', info.title, { code: info.code, fields: info.detail })
+      this._lastFailure = this._failureOf(info)
+      if (manual) {
+        this._transition('FAIL', { errorCode: info.code })
+        // 关键：对话框不能在这里 await —— 此时 _checkInFlight 仍为 true，
+        // 点「重试」会命中守卫直接 return（用户看到的是一次空操作）。
+        failureInfo = info
+      } else {
+        // 打扰边界：自动检查失败只写日志（不弹窗、不弹气泡、不切失败态）
+        this._transition('RESET')
+      }
+      result = { hasUpdate: false, errorCode: info.code }
     } finally {
+      // 守卫必须先释放：后面的失败对话框（含「重试」）要能真正再跑一次检查
       this._checkInFlight = false
       this.markCheckedAt(Date.now())
     }
+
+    if (failureInfo) {
+      const action = await this._failureDialog(failureInfo)
+      if (action === 'retry') this._retryRequested = true
+    }
+    // 下载/暂存阶段的失败对话框在守卫内弹出，它们同样把重试请求推迟到这里
+    if (this._retryRequested) {
+      this._retryRequested = false
+      return this.check({ manual: true })
+    }
+    return { ...result, phase: this.state.phase }
   }
 
   /** 对话框 + 分发到下载流程（检查阶段之外的部分不该长在 check 里） */
@@ -370,13 +420,13 @@ export class UpdateService {
       return
     }
 
-    const updateDir = path.join(app.getPath('userData'), 'update')
+    // 统一走注入的 UpdateLog（含自定义 userDataDir 的测试场景）：路径不允许在别处重算
     const ext = { 'mac-app': 'zip', 'win-nsis': 'exe', 'linux-appimage': 'AppImage' }[target.kind]
     // AppImage 直接落到目标同目录，保证 mv 不跨文件系统
     const pkgPath =
       target.kind === 'linux-appimage'
         ? `${target.path}.new`
-        : path.join(updateDir, stagedPackageName(release.version, ext))
+        : path.join(this.log.updateDir, stagedPackageName(release.version, ext))
 
     this._transition('DOWNLOAD_START', { version: release.version })
     this.log.append('download', '开始下载安装包', {
@@ -393,9 +443,14 @@ export class UpdateService {
         net.fetch
       )
     } catch (err) {
-      const info = classifyError('download', err, { expectedBytes: asset.size })
+      // httpStatus 显式传入：下载层现在只把状态码写进消息，E_DL_HTTP_* 靠它才能定性
+      const info = classifyError('download', err, {
+        expectedBytes: asset.size,
+        httpStatus: toNumberOrNull(err?.status ?? err?.statusCode)
+      })
       this._failure(info, 'download')
-      await this._failureDialog(info)
+      const action = await this._failureDialog(info)
+      if (action === 'retry') this._retryRequested = true
       return
     }
 
@@ -406,7 +461,8 @@ export class UpdateService {
     } catch (err) {
       const info = classifyError('stage', err)
       this._failure(info, 'stage')
-      await this._failureDialog(info, { pkgPath })
+      const action = await this._failureDialog(info, { pkgPath })
+      if (action === 'retry') this._retryRequested = true
       return
     }
 
@@ -445,15 +501,14 @@ export class UpdateService {
 
   /** macOS：解压 zip → 守护脚本换包（旧包入废纸篓）→ 重启 */
   async _stageMac(zipPath, bundle) {
-    const updateDir = path.join(app.getPath('userData'), 'update')
-    const extractDir = path.join(updateDir, 'extract')
+    const extractDir = path.join(this.log.updateDir, 'extract')
     await extractZip(zipPath, extractDir)
     const newApp = findAppBundle(extractDir)
     if (!newApp || !fs.existsSync(path.join(newApp, 'Contents', 'Info.plist'))) {
       throw new Error('安装包内容不完整')
     }
     const backup = path.join(os.homedir(), '.Trash', `vllm-pet-${this.getVersion()}-${Date.now()}.app`)
-    const scriptPath = path.join(updateDir, 'apply-update.sh')
+    const scriptPath = path.join(this.log.updateDir, 'apply-update.sh')
     fs.writeFileSync(scriptPath, buildApplyScript({ relaunch: 'open' }), { mode: 0o755 })
     // 平台差异：macOS/Linux 仍是「暂存即启动」（方案 §3.6，本阶段不动）
     this._spawnHelper('/bin/sh', [scriptPath, String(process.pid), bundle, newApp, backup])
@@ -466,13 +521,14 @@ export class UpdateService {
    */
   async _stageWindows(release, setupPath, targetExe, asset) {
     this._assertExecutable(setupPath) // MZ 头兜底校验（成本极低）
-    const updateDir = path.join(app.getPath('userData'), 'update')
+    // 路径统一从注入的 UpdateLog 取：自定义 userDataDir（测试/便携）时助手日志与合并路径才能一致
+    const updateDir = this.log.updateDir
     fs.mkdirSync(updateDir, { recursive: true })
 
     const now = new Date()
     const scriptPath = path.join(updateDir, helperScriptName(process.pid, now))
-    const logPath = path.join(updateDir, 'update-helper.log')
-    const resultPath = path.join(updateDir, 'result.json')
+    const logPath = this.log.helperLogPath
+    const resultPath = this.log.resultPath
     const waitMaxSec = watchdogSec('VLLM_PET_UPDATE_WAIT_WATCHDOG_MS', HELPER_WAIT_MAX_SEC)
     const installMaxSec = watchdogSec('VLLM_PET_UPDATE_INSTALL_WATCHDOG_MS', HELPER_INSTALL_MAX_SEC)
 
@@ -524,7 +580,7 @@ export class UpdateService {
   _stageAppImage(stagedPath, targetPath) {
     fs.chmodSync(stagedPath, 0o755)
     const backup = `${targetPath}.old-${Date.now()}`
-    const scriptPath = path.join(app.getPath('userData'), 'update', 'apply-update.sh')
+    const scriptPath = path.join(this.log.updateDir, 'apply-update.sh')
     fs.writeFileSync(scriptPath, buildApplyScript({ relaunch: 'direct' }), { mode: 0o755 })
     // 平台差异：暂存即启动（方案 §3.6）
     this._spawnHelper('/bin/sh', [scriptPath, String(process.pid), targetPath, stagedPath, backup])
@@ -588,10 +644,23 @@ export class UpdateService {
     if (this._commitStarted) return false
     const pending = this._staged
     if (!pending || pending.kind !== 'win-nsis') return false
+
+    // 重试上限：安装连续失败时不能每次退出都把用户拉回来（否则「退不掉应用」）。
+    // 到了上限就不提交，凭据留着（供后续「重试安装」/手动安装），应用可以安静地退出。
+    const attempts = Number(pending.attempts) || 1
+    if (pending.restored && attempts >= MAX_INSTALL_ATTEMPTS) {
+      this.log.append('commit', '已达安装重试上限，本次退出不再自动安装', {
+        code: E.INSTALL_NOT_APPLIED,
+        fields: `attempts=${attempts} max=${MAX_INSTALL_ATTEMPTS}`
+      })
+      return false
+    }
+
     this._commitStarted = true
-    // 记一次尝试，便于从日志判断「同一个安装包试了几次」
+    // 记一次尝试，便于从日志判断「同一个安装包试了几次」；committedAt 是「已提交」的唯一凭据
     try {
-      if (pending.restored) pending.attempts = (Number(pending.attempts) || 1) + 1
+      if (pending.restored) pending.attempts = attempts + 1
+      pending.committedAt = new Date().toISOString()
       // 只持久化协议的字段（kind/restored 是进程内的，不写进凭据文件）
       const { kind, restored, ...persisted } = pending
       this.log.writePending(persisted)
@@ -750,7 +819,11 @@ export class UpdateService {
    * 对话框 / 进程
    * ------------------------------------------------------------------ */
 
-  /** 失败详情：阶段 + 错误码 + 一句人话 + 建议 + 日志（退出码只作诊断字段） */
+  /**
+   * 失败详情：阶段 + 错误码 + 一句人话 + 建议 + 日志（退出码只作诊断字段）。
+   * 不在这里重跑检查：返回用户选了哪个动作，由调用方在守卫释放后再发起重试。
+   * @returns {Promise<'retry'|'open-log'|null>}
+   */
   async _failureDialog(info, { pkgPath = null } = {}) {
     const errPhase = errorInfo(info.code).phase || '-'
     const lines = [
@@ -764,8 +837,13 @@ export class UpdateService {
     ]
     const buttons = info.retryable ? ['重试', '打开日志文件夹', '关闭'] : ['打开日志文件夹', '关闭']
     const choice = await this._ask('更新失败', lines.join('\n'), buttons)
-    if (buttons[choice] === '重试') await this.check({ manual: true })
-    else if (buttons[choice] === '打开日志文件夹') shell.showItemInFolder(this.log.logPath)
+    const picked = buttons[choice]
+    if (picked === '重试') return 'retry'
+    if (picked === '打开日志文件夹') {
+      shell.showItemInFolder(this.log.logPath)
+      return 'open-log'
+    }
+    return null
   }
 
   _spawnHelper(cmd, args, extra = {}) {
@@ -806,6 +884,17 @@ export class UpdateService {
       noLink: true
     })
   }
+}
+
+/**
+ * 重试安装是否无意义（返回原因，否则 null）。
+ * 提权被拒 / 安装包不在时，再试一次只会重复失败并把应用拉回来，因此清凭据停止自动重试。
+ */
+function retryBlockedReason(pending, decision, existsSync) {
+  if (decision?.outcome === 'elevation-denied') return '提权被拒'
+  if (!pending?.pkgPath) return '安装包路径缺失'
+  if (!existsSync(pending.pkgPath)) return '安装包不存在'
+  return null
 }
 
 /** 轮询等一个文件出现（探针 token） */

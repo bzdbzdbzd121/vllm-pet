@@ -385,6 +385,16 @@ function openSettingsWindow() {
     // 设置窗关闭后恢复无 Dock 图标（桌宠常驻托盘）
     if (process.platform === 'darwin' && !SMOKE) app.dock?.hide()
   })
+  // 面板是后打开的：加载完成后主动推一次当前状态，否则「启动恢复出的失败」在面板里看不到
+  settingsWin.webContents.on('did-finish-load', () => {
+    const state = updater?.getState?.()
+    if (!state) return
+    try {
+      if (settingsWin && !settingsWin.isDestroyed()) settingsWin.webContents.send('update:state', state)
+    } catch {
+      /* 窗口正在关闭：忽略 */
+    }
+  })
 }
 
 /* ---------------- 皮肤目录 ---------------- */

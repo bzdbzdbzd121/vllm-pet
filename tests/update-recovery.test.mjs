@@ -11,6 +11,8 @@ const PENDING = {
   host: 'wscript',
   scriptPath: 'C:\\Users\\a\\AppData\\Roaming\\vllm-pet\\update\\apply-update-1234-20261126T075812.vbs',
   createdAt: '2026-11-26T07:58:12.345Z',
+  // prepareForQuit 写入：没有它就不算「已提交安装」（见建议 10）
+  committedAt: '2026-11-26T07:59:00.000Z',
   attempts: 1
 }
 
@@ -23,6 +25,24 @@ test('decideRecovery: 没有 pending → 无动作', () => {
   const d = decideRecovery({ pending: null, actualVersion: '0.3.4', result: null })
   assert.equal(d.outcome, 'none')
   assert.equal(d.code, null)
+})
+
+test('decideRecovery: 有凭据但未提交（committedAt 缺失）→ staged，不判失败', () => {
+  for (const committedAt of [undefined, null, '']) {
+    const d = decideRecovery({
+      pending: { ...PENDING, committedAt },
+      actualVersion: '0.3.4',
+      result: null
+    })
+    assert.equal(d.outcome, 'staged', `committedAt=${String(committedAt)}`)
+    assert.equal(d.code, null)
+    assert.match(d.detail, /committedAt=missing/)
+  }
+  // 版本已到位（用户手动装了新版）仍优先判成功，不因缺 committedAt 报 staged
+  assert.equal(
+    decideRecovery({ pending: { ...PENDING, committedAt: undefined }, actualVersion: '0.3.5' }).outcome,
+    'ok'
+  )
 })
 
 test('decideRecovery: 版本相等 → ok（清场）', () => {

@@ -14,7 +14,7 @@ import { E } from './update-errors.js'
 export const ELEVATION_DENIED_EXIT = 0x666666
 
 /**
- * @typedef {{ outcome: 'none'|'ok'|'not-applied'|'timeout'|'elevation-denied'|'helper-crash',
+ * @typedef {{ outcome: 'none'|'staged'|'ok'|'not-applied'|'timeout'|'elevation-denied'|'helper-crash',
  *             code: string|null, detail: string|null }} RecoveryDecision
  */
 
@@ -39,6 +39,16 @@ export function decideRecovery({ pending = null, actualVersion = null, result = 
 
   const expected = pending.version
   const versionText = `actual=${fmt(actualVersion)} expected=${expected}`
+
+  // 有凭据但从未提交（用户选了「退出时安装」却一直没退出、或被强制结束）→
+  // 这不是失败：助手根本没跑过，下次退出时照常安装
+  if (!pending.committedAt) {
+    return {
+      outcome: 'staged',
+      code: null,
+      detail: `${versionText} committedAt=missing（本次尚未提交安装）`
+    }
+  }
 
   // 结果文件缺失/损坏：助手没跑到写结果这一步（被强杀、被杀软拦、脚本宿主被禁）
   if (!result || typeof result !== 'object') {

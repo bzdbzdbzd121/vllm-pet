@@ -72,8 +72,33 @@ test('updater: 检查请求 15 秒超时 + 自动检查 6 小时节流 + 失败�
   assert.match(UPDATER, /lastCheckAt/)
   assert.match(UPDATER, /classifyError\('check'/)
   assert.match(UPDATER, /rateLimitReset/)
-  // 自动检查失败只写日志，不切失败态
-  assert.match(UPDATER, /自动检查失败只写日志/)
+})
+
+test('updater: 失败对话框不自己重跑检查（重试由 check 在守卫释放后发起）', () => {
+  const dialog = methodBody(UPDATER, 'async _failureDialog(')
+  assert.doesNotMatch(dialog, /this\.check\(/, '对话框内重试会命中 _checkInFlight 守卫变成空操作')
+  assert.match(dialog, /return 'retry'/)
+  // check() 的失败对话框必须在 finally（守卫释放）之后
+  const check = methodBody(UPDATER, 'async check(')
+  const finallyIdx = check.indexOf('this._checkInFlight = false')
+  const dialogIdx = check.indexOf('await this._failureDialog(')
+  assert.ok(finallyIdx > 0 && dialogIdx > finallyIdx, '对话框必须在释放守卫之后')
+})
+
+test('updater: 路径统一走注入的 UpdateLog（不在别处重算 userDataDir）', () => {
+  const calls = UPDATER.match(/app\.getPath\('userData'\)/g) || []
+  assert.equal(calls.length, 1, '只允许构造 UpdateLog 时出现一次')
+  assert.match(UPDATER, /this\.log\.updateDir/)
+  assert.match(UPDATER, /this\.log\.helperLogPath/)
+  assert.match(UPDATER, /this\.log\.resultPath/)
+})
+
+test('updater: 安装重试有上限，提权被拒/安装包不在时清凭据', () => {
+  assert.match(UPDATER, /MAX_INSTALL_ATTEMPTS = 3/)
+  assert.match(UPDATER, /已达安装重试上限/)
+  assert.match(UPDATER, /retryBlockedReason\(pending, decision, fs\.existsSync\)/)
+  assert.match(UPDATER, /this\.log\.clearPending\(\)/)
+  assert.match(UPDATER, /pending\.committedAt = new Date\(\)\.toISOString\(\)/)
 })
 
 test('updater: 对话框的 Esc 落在安全项（稍后 / 退出时安装）', () => {
@@ -93,6 +118,13 @@ test('main: 托盘由状态驱动、失败弹气泡、before-quit 提交、启�
   assert.match(MAIN, /prepareForQuit\(\)/)
   assert.match(MAIN, /updater\.recover\(\)/)
   assert.match(MAIN, /lastCheckAt/)
+})
+
+test('main: 设置窗口加载完成后主动推一次当前状态（面板后打开也能看到失败）', () => {
+  const hook = /settingsWin\.webContents\.on\('did-finish-load',[\s\S]{0,400}?\n  \}\)/.exec(MAIN)
+  assert.ok(hook, '缺少 did-finish-load 钩子')
+  assert.match(hook[0], /updater\?\.getState\?\.\(\)/)
+  assert.match(hook[0], /send\('update:state'/) 
 })
 
 test('preload: 暴露 onUpdateState 订阅且可解绑', () => {

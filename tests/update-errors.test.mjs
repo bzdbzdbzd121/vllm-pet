@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { classifyError, errorInfo, E, ERROR_CODES } from '../src/shared/update-errors.js'
+import { classifyError, errorInfo, httpStatusOf, E, ERROR_CODES } from '../src/shared/update-errors.js'
 
 /** 造一个带 code 的错误（模拟 Node syscall 错误） */
 function sysError(code, message = `boom ${code}`) {
@@ -81,6 +81,40 @@ test('classifyError: 403 但仍有配额 → 普通 HTTP 码，不当限流', ()
   const info = classifyError('check', new Error('HTTP 403'), { httpStatus: 403, rateLimitRemaining: 12 })
   assert.equal(info.code, 'E_CHECK_HTTP_403')
   assert.equal(info.retryable, false)
+})
+
+test('classifyError: 缺 x-ratelimit-remaining 的 403 不得当成限流（null 不能当 0）', () => {
+  for (const remaining of [null, undefined, '', 'unknown', NaN]) {
+    const info = classifyError('check', new Error('HTTP 403'), { httpStatus: 403, rateLimitRemaining: remaining })
+    assert.equal(info.code, 'E_CHECK_HTTP_403', `remaining=${String(remaining)} 不应被当成 0`)
+  }
+  // HTTP 头本来就是字符串：'0' 仍要识别为限流
+  assert.equal(
+    classifyError('check', new Error('x'), { httpStatus: 403, rateLimitRemaining: '0' }).code,
+    'E_CHECK_RATE_LIMIT'
+  )
+})
+
+test('classifyError: stage 阶段兜底为 E_STAGE_FAIL（E_STAGE_FAIL 必须打得出）', () => {
+  assert.equal(classifyError('stage', new Error('写入 pending.json 失败')).code, 'E_STAGE_FAIL')
+  assert.equal(classifyError('stage', null).code, 'E_STAGE_FAIL')
+  // 其他阶段的兜底不能被顺手改掉
+  assert.equal(classifyError('download', new Error('???')).code, 'E_UNKNOWN')
+  assert.equal(classifyError('verify', new Error('???')).code, 'E_VERIFY_MAGIC')
+})
+
+test('classifyError: 从错误对象/文本取 HTTP 状态，E_DL_HTTP_* 可达', () => {
+  assert.equal(classifyError('download', new Error('下载失败：HTTP 503')).code, 'E_DL_HTTP_503')
+  assert.equal(classifyError('download', new Error('下载失败：HTTP 404')).code, 'E_DL_HTTP_404')
+  assert.equal(classifyError('check', new Error('HTTP 500')).code, 'E_CHECK_HTTP_500')
+  // 显式 status 优先于文本
+  assert.equal(
+    classifyError('download', Object.assign(new Error('HTTP 404'), { status: 502 })).code,
+    'E_DL_HTTP_502'
+  )
+  assert.equal(httpStatusOf(new Error('HTTP 418')), 418)
+  assert.ok(Number.isNaN(httpStatusOf(new Error('no status'))))
+  assert.ok(Number.isNaN(httpStatusOf(null)))
 })
 
 test('classifyError: 404 → E_CHECK_HTTP_404 不可重试；503 → E_CHECK_HTTP_503 可重试', () => {
