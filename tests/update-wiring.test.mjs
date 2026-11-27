@@ -190,6 +190,13 @@ test('updater: 启动清理规则覆盖旧包/旧 cmd/过期脚本，且跳过 p
   assert.match(cleanup, /pending\?\.pkgPath/) // pending 引用的包要跳过
   assert.match(cleanup, /pending\?\.scriptPath/)
   assert.match(cleanup, /pendingPath/) // 协议文件本身也不在清理范围
+  // 停止自动安装后保留的安装包：kept.json 纳入 keep 集合，否则下次启动就被当无引用旧包删掉
+  assert.match(cleanup, /this\.log\.readKept\(\)/)
+  assert.match(cleanup, /this\.log\.keptPath/)
+  // 安装包清理只在 Windows 生效：POSIX 没有 pending 协议保护“已下载等脚本搬运”的包
+  assert.match(cleanup, /cleanupPackages = process\.platform === 'win32'/)
+  assert.match(UPDATER, /_keepPackageForManualInstall\(/)
+  assert.match(methodBody(UPDATER, '_abandonAutoInstall('), /_keepPackageForManualInstall\(/)
 })
 
 test('download: 体积校验/续传起点取落盘文件，删除有重试且不影响定性', () => {

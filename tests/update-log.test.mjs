@@ -119,3 +119,22 @@ test('UpdateLog.mergeHelperLog: 并入主日志后删除助手日志', () => {
   // 幂等：没有助手日志时返回 0
   assert.equal(log.mergeHelperLog(), 0)
 })
+
+test('UpdateLog: kept.json 读写（只保留最新一条，坏内容按空处理）', () => {
+  const log = makeLog()
+  assert.equal(log.keptPath, path.join(log.updateDir, 'kept.json'))
+  assert.deepEqual(log.readKept(), [], '没有文件 = 空列表')
+
+  assert.equal(log.writeKept(['C:\\a\\vllm-pet-0.3.5.exe']), true)
+  assert.deepEqual(log.readKept(), ['C:\\a\\vllm-pet-0.3.5.exe'])
+
+  // 覆盖写：只保留最新一份
+  log.writeKept(['/tmp/b/vllm-pet-0.3.6.exe'])
+  assert.deepEqual(log.readKept(), ['/tmp/b/vllm-pet-0.3.6.exe'])
+
+  // 损坏内容不能把启动恢复弄崩
+  fs.writeFileSync(log.keptPath, 'not json')
+  assert.deepEqual(log.readKept(), [])
+  fs.writeFileSync(log.keptPath, '[1, 2, "x/y.exe"]')
+  assert.deepEqual(log.readKept(), ['x/y.exe'], '容忍裸数组并过滤非法项')
+})

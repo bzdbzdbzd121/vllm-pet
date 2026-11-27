@@ -226,10 +226,13 @@ export class UpdateService {
    * 效果：托盘不再说「退出时会安装」，`check()` 也不再因 `_staged` 早退（用户能重新检查）。
    */
   _abandonAutoInstall(info, { reason, detail = null, pkgPath = null } = {}) {
-    const keptPkg = pkgPath || this._staged?.pkgPath || null
+    const candidate = pkgPath || this._staged?.pkgPath || null
+    // 保留安装包：登记到 kept.json，否则下次启动的清理会把它当“无引用旧包”删掉，
+    // 而失败详情里又让用户“手动运行保留的安装包”。
+    const keptPkg = this._keepPackageForManualInstall(candidate)
     this.log.append('install', '停止自动安装', {
       code: info.code,
-      fields: `reason=${reason}${keptPkg ? ` pkg=${path.basename(keptPkg)}` : ''}`
+      fields: `reason=${reason}${keptPkg ? ` kept=${path.basename(keptPkg)}` : ''}`
     })
     this.log.clearPending()
     this.log.clearResult()
@@ -246,6 +249,24 @@ export class UpdateService {
     }
     this._transition('FAIL', { errorCode: info.code })
     return this._lastFailure
+  }
+
+  /**
+   * 把安装包登记为「留给用户手动运行」。
+   * 返回登记后的绝对路径（不存在/登记失败时返回原路径或 null）。
+   */
+  _keepPackageForManualInstall(pkgPath) {
+    if (typeof pkgPath !== 'string' || !pkgPath) return null
+    const absolute = path.resolve(pkgPath)
+    try {
+      if (!fs.existsSync(absolute)) return null
+    } catch {
+      return null
+    }
+    if (!this.log.writeKept([absolute])) {
+      this.log.append('install', '保留安装包登记失败（下次启动可能被清理）', { fields: absolute })
+    }
+    return absolute
   }
 
   /* ------------------------------------------------------------------ *
@@ -548,11 +569,24 @@ export class UpdateService {
   _cleanupStaleUpdateFiles() {
     const dir = this.log.updateDir
     const pending = this.log.readPending()
+    const keptPaths = this.log.readKept().map((p) => path.resolve(p))
     const keep = new Set(
-      [this.log.pendingPath, this.log.resultPath, this.log.helperLogPath, pending?.pkgPath, pending?.scriptPath]
+      [
+        this.log.pendingPath,
+        this.log.resultPath,
+        this.log.helperLogPath,
+        this.log.keptPath,
+        pending?.pkgPath,
+        pending?.scriptPath,
+        ...keptPaths
+      ]
         .filter((p) => typeof p === 'string' && p)
         .map((p) => path.resolve(p))
     )
+    // 安装包只在 Windows 上清：POSIX 侧没有 pending/committedAt 协议，无法区分
+    // 「已下载、等待助手脚本搬运」与「垃圾」；误删会让已 spawn 的脚本搬运失败
+    // （macOS 会回滚、AppImage 白下）。POSIX 的暂存包由下一次下载覆盖，不会无限堆积。
+    const cleanupPackages = process.platform === 'win32'
     const removed = []
     try {
       for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -564,7 +598,7 @@ export class UpdateService {
           name.endsWith('.part') ||
           /^apply-update.*\.(cmd|vbs)$/i.test(name) || // 旧 cmd 助手 + 过期助手脚本
           /^probe-.*\.(vbs|ok)$/i.test(name) || // 一次性探针
-          /^vllm-pet[-._].*\.(exe|zip|AppImage|deb)$/i.test(name) // 无引用的旧安装包
+          (cleanupPackages && /^vllm-pet[-._].*\.(exe|zip|AppImage|deb)$/i.test(name)) // 无引用的旧安装包
         if (!stale) continue
         try {
           fs.rmSync(full, { force: true })
@@ -576,19 +610,15 @@ export class UpdateService {
     } catch {
       /* 目录不存在/不可读：没有可清理的 */
     }
-    // Linux AppImage 的暂存/临时文件落在目标旁边，不在 updateDir
-    const target = this._installTarget()
-    if (target) {
-      for (const candidate of [`${target.path}.new`, `${target.path}.new.part`]) {
-        if (keep.has(path.resolve(candidate))) continue
-        try {
-          fs.rmSync(candidate, { force: true })
-          removed.push(path.basename(candidate))
-        } catch {
-          /* 同上 */
-        }
+    // 保留列表里已经不存在的条目顺手剪掉，避免 kept.json 越积越脏
+    const survivingKept = keptPaths.filter((p) => {
+      try {
+        return fs.existsSync(p)
+      } catch {
+        return false
       }
-    }
+    })
+    if (survivingKept.length !== keptPaths.length) this.log.writeKept(survivingKept)
     if (removed.length > 0) {
       this.log.append('recover', '已清理过期的更新残留文件', { fields: `files=${removed.join(',')}` })
     }

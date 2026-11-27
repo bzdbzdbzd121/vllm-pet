@@ -609,12 +609,23 @@ function seedUpdateDir(dir, { withPending = true } = {}) {
   return { updateDir, files }
 }
 
-test('C：启动清理——pending 引用的包/脚本保留，旧 cmd/过期脚本/探针/残留 .part 被删', { timeout: 5000 }, async () => {
+/** 临时切换 platform（清理规则按平台分支）；仅同步体可用 */
+function withPlatform(platform, fn) {
+  const desc = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true })
+  try {
+    return fn()
+  } finally {
+    Object.defineProperty(process, 'platform', desc)
+  }
+}
+
+test('C：win32 启动清理——pending 引用保留，旧包/旧 cmd/过期脚本/探针/残留 .part 被删', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   const { updateDir, files } = seedUpdateDir(dir, { withPending: true })
 
   const { svc } = makeService({ userDataDir: dir })
-  svc.recover()
+  withPlatform('win32', () => svc.recover())
 
   for (const name of ['refPkg', 'refScript', 'unrelated']) {
     assert.ok(fs.existsSync(files[name]), `必须保留 ${path.basename(files[name])}`)
@@ -622,21 +633,92 @@ test('C：启动清理——pending 引用的包/脚本保留，旧 cmd/过期�
   for (const name of ['stalePkg', 'legacyCmd', 'staleVbs', 'probe', 'probeOk', 'part']) {
     assert.equal(fs.existsSync(files[name]), false, `应清理 ${path.basename(files[name])}`)
   }
-  // pending/result 这类协议文件不在清理范围内
   assert.ok(fs.existsSync(path.join(updateDir, 'pending.json')))
-  const log = fs.readFileSync(svc.log.logPath, 'utf8')
-  assert.match(log, /已清理过期的更新残留文件/)
+  assert.match(fs.readFileSync(svc.log.logPath, 'utf8'), /已清理过期的更新残留文件/)
 })
 
-test('C：无 pending 时旧安装包与脚本全部清理（不碰无关文件）', { timeout: 5000 }, async () => {
+test('C：win32 无 pending 时旧安装包与脚本全部清理（不碰无关文件）', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   const { files } = seedUpdateDir(dir, { withPending: false })
 
   const { svc } = makeService({ userDataDir: dir })
-  svc.recover()
+  withPlatform('win32', () => svc.recover())
 
   for (const name of ['refPkg', 'refScript', 'stalePkg', 'legacyCmd', 'staleVbs', 'probe', 'probeOk', 'part']) {
     assert.equal(fs.existsSync(files[name]), false, `应清理 ${path.basename(files[name])}`)
   }
   assert.ok(fs.existsSync(files.unrelated), '不认识的文件不能删')
+})
+
+test('C：POSIX 不清安装包（没有 pending 协议保护“已下载等脚本搬运”的包）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { files } = seedUpdateDir(dir, { withPending: false })
+
+  const { svc } = makeService({ userDataDir: dir })
+  withPlatform(process.platform === 'win32' ? 'darwin' : process.platform, () => svc.recover())
+
+  // 安装包一律保留：宁可多占一个文件，也不能让已 spawn 的助手脚本搬运失败
+  for (const name of ['refPkg', 'stalePkg']) {
+    assert.ok(fs.existsSync(files[name]), `POSIX 必须保留 ${path.basename(files[name])}`)
+  }
+  // .cmd/.vbs/探针/.part 是 Windows 侧残留物，与平台无关，照旧清掉
+  for (const name of ['refScript', 'legacyCmd', 'staleVbs', 'probe', 'probeOk', 'part']) {
+    assert.equal(fs.existsSync(files[name]), false, `应清理 ${path.basename(files[name])}`)
+  }
+  // POSIX 自己用的换包脚本是 apply-update.sh，绝不能删
+  assert.ok(fs.existsSync(path.join(path.dirname(files.refScript), 'notes.txt')), '无关文件不动')
+})
+
+/* ------------------------------------------------------------------ *
+ * 重要：停止自动安装后保留的安装包，必须活过下一次启动
+ * ------------------------------------------------------------------ */
+
+test('重要：abandon 保留的安装包在下次启动仍在（kept.json 保护），且可直接手动运行', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const updateDir = path.join(dir, 'update')
+  fs.mkdirSync(updateDir, { recursive: true })
+  const pkg = path.join(updateDir, 'vllm-pet-9.9.9.exe')
+  const payload = Buffer.from('MZ' + 'k'.repeat(120))
+  fs.writeFileSync(pkg, payload)
+  writeJson(dir, 'pending.json', {
+    version: '9.9.9',
+    pkgPath: pkg,
+    host: 'direct',
+    committedAt: '2026-11-26T08:00:00Z',
+    attempts: 1
+  })
+  writeJson(dir, 'result.json', { helper: 'ok', installerExit: 0x666666, relaunch: 'ok' })
+
+  // 第一次启动：提权被拒 → 停止自动安装，但保留安装包供手动运行
+  const first = makeService({ userDataDir: dir })
+  const decision = withPlatform('win32', () => first.svc.recover())
+  assert.equal(decision.code, 'E_INSTALL_ELEVATION_DENIED')
+  assert.equal(decision.pkgPath, pkg)
+  assert.ok(fs.existsSync(pkg), 'abandon 当场不能删包')
+  assert.deepEqual(first.svc.log.readKept(), [pkg], 'kept.json 要登记保留的包')
+
+  // 第二次启动（模拟重启）：清理不得把它当“无引用的旧包”删掉
+  const second = makeService({ userDataDir: dir })
+  withPlatform('win32', () => second.svc.recover())
+  assert.ok(fs.existsSync(pkg), '重启后保留的安装包必须还在（界面还让用户手动运行它）')
+  assert.deepEqual(fs.readFileSync(pkg), payload, '内容完整，可直接双击安装')
+  assert.deepEqual(second.svc.log.readKept(), [pkg], 'kept.json 仍然有效')
+
+  // 用户自己删掉后，条目会在下次启动被顺手剪掉
+  fs.rmSync(pkg, { force: true })
+  const third = makeService({ userDataDir: dir })
+  withPlatform('win32', () => third.svc.recover())
+  assert.deepEqual(third.svc.log.readKept(), [], '不存在的保留条目要清理')
+})
+
+test('C：POSIX 的换包脚本 apply-update.sh 不在清理范围', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const updateDir = path.join(dir, 'update')
+  fs.mkdirSync(updateDir, { recursive: true })
+  const posixScript = path.join(updateDir, 'apply-update.sh')
+  fs.writeFileSync(posixScript, '#!/bin/sh\n')
+
+  const { svc } = makeService({ userDataDir: dir })
+  withPlatform(process.platform === 'win32' ? 'linux' : process.platform, () => svc.recover())
+  assert.ok(fs.existsSync(posixScript), '已 spawn 的 POSIX 换包脚本不能被启动清理删掉')
 })

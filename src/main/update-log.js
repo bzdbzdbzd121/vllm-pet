@@ -32,6 +32,7 @@ export class UpdateLog {
     this.helperLogPath = path.join(this.updateDir, 'update-helper.log')
     this.pendingPath = path.join(this.updateDir, 'pending.json')
     this.resultPath = path.join(this.updateDir, 'result.json')
+    this.keptPath = path.join(this.updateDir, 'kept.json')
     this.maxBytes = maxBytes
     this.keep = Math.max(1, keep)
     this.now = now
@@ -98,6 +99,25 @@ export class UpdateLog {
   /** @returns {object|null} result.json（助手写的观察值） */
   readResult() {
     return this._readJson(this.resultPath)
+  }
+
+  /**
+   * `kept.json`：停止自动安装后**留给用户手动运行**的安装包路径。
+   * 为什么用状态文件而不是把包挪到 kept/ 子目录：不移动文件，失败详情里给用户的路径就是
+   * 文件真实位置（用户在文件管理器里能直接找到）；而且 Windows 上安装包常被安全软件占用，
+   * rename 会失败，写一个小 JSON 不会。
+   * @returns {string[]}
+   */
+  readKept() {
+    const data = this._readJson(this.keptPath)
+    const list = Array.isArray(data?.packages) ? data.packages : Array.isArray(data) ? data : []
+    return list.filter((p) => typeof p === 'string' && p)
+  }
+
+  /** 覆盖写入保留列表（只保留最新一份） */
+  writeKept(paths) {
+    const list = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === 'string' && p)
+    return this._writeJson(this.keptPath, { packages: list })
   }
 
   /** @returns {boolean} */
