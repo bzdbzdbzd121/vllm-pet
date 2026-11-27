@@ -21,13 +21,13 @@ function loadPanel() {
   src = src.replace(/^export /gm, '')
   const factory = vm.runInThisContext(
     `(function (listAvailableSkins, normalizeHoverFade, PHASE, phaseText, document, console) {\n${src}\n` +
-      `return { hoverFadeFormState, hoverFadeFromForm, SettingsPanel }\n})`
+      `return { hoverFadeFormState, hoverFadeFromForm, SettingsPanel, retryReasonText }\n})`
   )
   const noDom = { createElement: () => { throw new Error('本测试不实例化 DOM') } }
   return factory(async () => [], normalizeHoverFade, PHASE, phaseText, noDom, console)
 }
 
-const { hoverFadeFormState, hoverFadeFromForm } = loadPanel()
+const { hoverFadeFormState, hoverFadeFromForm, retryReasonText } = loadPanel()
 
 /* ---------------- 回填：config → 表单初值 ---------------- */
 
@@ -141,4 +141,43 @@ test('滑块样式：robot.css 覆盖 range 输入', () => {
   const css = fs.readFileSync(path.join(ROOT, 'src/renderer/robot/robot.css'), 'utf8')
   assert.match(css, /\.pet-settings input\[type="range"\]\s*\{[^}]*width:\s*100%/, '滑块缺宽度样式')
   assert.match(css, /\.pet-settings input\[type="range"\]\s*\{[^}]*accent-color/, '滑块缺主题色样式')
+})
+
+/* ---------------- 「重试安装」失败原因 → 可见文案 ---------------- */
+
+test('retryReasonText: 主进程所有 reason 都有专属中文文案（不是空话、也不含伪造错误码）', () => {
+  // 与 src/main/updater.js 中 retryInstall() 的返回 reason 一一对应
+  const reasons = [
+    'already-staged',
+    'pkg-missing',
+    'busy',
+    'not-newer',
+    'unsupported-platform',
+    'unsupported-form',
+    'no-target',
+    'bad-name',
+    'bad-package',
+    'pending-write-failed',
+    'ipc-failed',
+    'no-updater'
+  ]
+  const texts = new Set()
+  for (const reason of reasons) {
+    const text = retryReasonText(reason)
+    assert.ok(text && text.length >= 6, `${reason} 缺可见文案`)
+    assert.doesNotMatch(text, /E_[A-Z_]+/, `${reason} 的文案不得出现伪造错误码`)
+    assert.doesNotMatch(text, /undefined|unknown/, `${reason} 的文案不能是占位符`)
+    assert.notEqual(text, retryReasonText('default'), `${reason} 应有专属文案`)
+    texts.add(text)
+  }
+  assert.equal(texts.size, reasons.length, '每条 reason 的文案要能区分')
+  // 未知/缺失 reason 落到兜底文案，且有可操作性
+  for (const weird of [undefined, null, '', '从未见过的 reason', 42]) {
+    const text = retryReasonText(weird)
+    assert.ok(text && text.length >= 6)
+    assert.doesNotMatch(text, /E_[A-Z_]+/)
+  }
+  assert.match(retryReasonText('not-newer'), /重新检查更新/)
+  assert.match(retryReasonText('busy'), /等这次结束再试/)
+  assert.match(retryReasonText('already-staged'), /退出小V 时就会安装/)
 })

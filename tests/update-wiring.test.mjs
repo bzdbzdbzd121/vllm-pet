@@ -181,6 +181,20 @@ test('阶段 3：形态守卫 / 重试安装 / 打开日志 / 复制诊断的接
   assert.match(PANEL, /copyText\(/)
 })
 
+test('返工：「重试安装」的可见性由主进程 canRetryInstall() 决定，且不伪造错误码', () => {
+  // 面板：失败态先隐藏，再按主进程汇报的 canRetryInstall 决定显示
+  assert.match(PANEL, /retryBtn\.hidden = true/)
+  assert.match(PANEL, /failure\?\.canRetryInstall !== true/)
+  assert.match(PANEL, /this\._lastState !== state/)
+  // 主进程：只汇报已有门禁结果，不在此处改判定
+  assert.match(MAIN, /const canRetryInstall = updater\?\.canRetryInstall\?\.\(\) === true/)
+  assert.match(MAIN, /return \{ \.\.\.failure, canRetryInstall, diagnostics:/)
+  // 渲染层不得再伪造错误码，也不得只对某一种 reason 反馈
+  assert.doesNotMatch(PANEL, /E_STAGE_FAIL/)
+  assert.match(PANEL, /retryReasonText\(res\?\.reason\)/)
+  assert.match(PANEL, /showUpdateFeedback\(/)
+})
+
 test('阶段 3：config:save 不得把忙碌期托盘项改回可点（托盘只由状态对象重建）', () => {
   const save = /ipcMain\.handle\('config:save'[\s\S]*?\n  \}\)/.exec(MAIN)[0]
   assert.match(save, /rebuildTrayMenu\(\)/)

@@ -154,6 +154,7 @@ export class SettingsPanel {
         <button class="btn-open-log" type="button" ${this.bridge ? '' : 'disabled'}>打开日志文件夹</button>
         <button class="btn-copy-diag" type="button" ${this.bridge ? '' : 'disabled'}>复制诊断信息</button>
       </div>
+      <div class="update-feedback" data-update-feedback hidden style="margin-top:8px;color:#ffd479;font-size:12px;line-height:1.5;white-space:pre-line"></div>
       <div class="update-status" data-update-status hidden style="margin-top:8px;color:#9fc0c9;font-size:12px;line-height:1.5;white-space:pre-line"></div>
       ${this.bridge ? '' : '<div class="hint">浏览器预览模式不支持检查更新</div>'}
 
@@ -203,13 +204,19 @@ export class SettingsPanel {
         btn.textContent = label
       }, 1200)
     })
-    el.querySelector('.btn-retry-install')?.addEventListener('click', () => {
-      Promise.resolve(this.bridge?.retryInstall?.()).then((res) => {
-        // 成功时主进程会主动退出安装；失败就再弹一次详情（由托盘/主进程负责文案）
-        if (res && res.ok === false && res.reason === 'pkg-missing') {
-          this.renderUpdateState({ ...(this._lastState || {}), phase: PHASE.FAILED, errorCode: 'E_STAGE_FAIL' })
-        }
-      })
+    el.querySelector('.btn-retry-install')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget
+      btn.disabled = true
+      let res = null
+      try {
+        res = await Promise.resolve(this.bridge?.retryInstall?.())
+      } catch {
+        res = { ok: false, reason: 'ipc-failed' }
+      }
+      if (res?.ok) return // 成功时主进程会立刻退出安装，不需要再更新界面
+      // 所有 reason 都有可见文案；不伪造错误码（错误码只由主进程给）
+      this.showUpdateFeedback(retryReasonText(res?.reason))
+      btn.disabled = false
     })
     // 更新状态订阅：本阶段只用于显示阶段与失败详情（含错误码与日志路径）
     this._offUpdate = this.bridge?.onUpdateState?.((state) => this.renderUpdateState(state))
@@ -275,9 +282,21 @@ export class SettingsPanel {
     this._lastState = state
     const el = this.el?.querySelector('[data-update-status]')
     const btn = this.el?.querySelector('.btn-update')
-    // 「重试安装」只在失败态出现（就绪/下载中都不该有第二条安装路径）
+    // 「重试安装」：失败态才候选，是否真的显示**由主进程的 canRetryInstall() 决定**
+    // （包在不在、版本够不够、有没有在忙碌——渲染层不重复实现这些判断）
     const retryBtn = this.el?.querySelector('.btn-retry-install')
-    if (retryBtn) retryBtn.hidden = state.phase !== PHASE.FAILED
+    if (retryBtn) {
+      retryBtn.hidden = true
+      if (state.phase === PHASE.FAILED) {
+        Promise.resolve(this.bridge?.getUpdateFailure?.())
+          .then((failure) => {
+            if (this._lastState !== state) return // 状态已变，丢弃过期结果
+            retryBtn.hidden = failure?.canRetryInstall !== true
+          })
+          .catch(() => {})
+      }
+    }
+    this._clearFeedback()
     const downloading = state.phase === PHASE.DOWNLOADING
     if (btn) {
       const pct =
@@ -301,6 +320,22 @@ export class SettingsPanel {
     if (state.logPath) parts.push(`日志：${state.logPath}`)
     el.hidden = false
     el.textContent = parts.join('\n')
+  }
+
+  /** 显示一条更新区反馈（重试安装的失败原因等），不写进错误码 */
+  showUpdateFeedback(text) {
+    const el = this.el?.querySelector('[data-update-feedback]')
+    if (!el || !text) return
+    el.textContent = text
+    el.hidden = false
+  }
+
+  _clearFeedback() {
+    const el = this.el?.querySelector('[data-update-feedback]')
+    if (el) {
+      el.hidden = true
+      el.textContent = ''
+    }
   }
 
   /** 主进程拿不到失败详情时的兜底诊断（只有状态对象里的字段） */
@@ -339,6 +374,33 @@ function esc(s) {
 }
 
 
+
+/**
+ * 「重试安装」返回的 reason → 一句可见文案。
+ * 为什么不用错误码：这些 reason 是操作前置条件，不是错误；硬塞一个码会让人以为出了故障。
+ * @param {string|undefined} reason
+ * @returns {string}
+ */
+export function retryReasonText(reason) {
+  const key = typeof reason === 'string' ? reason : ''
+  return RETRY_REASON_TEXT[key] || RETRY_REASON_TEXT.default
+}
+
+const RETRY_REASON_TEXT = Object.freeze({
+  'already-staged': '更新已就绪：退出小V 时就会安装，不需要重试',
+  'pkg-missing': '保留的安装包已不在了，请重新点「检查更新」',
+  busy: '正在检查或下载更新，等这次结束再试',
+  'not-newer': '保留的安装包不比当前版本新，已作废，请重新检查更新',
+  'unsupported-platform': '当前系统不支持用更新助手重试安装，请手动运行保留的安装包',
+  'unsupported-form': '便携版/开发模式不支持自动更新，请去发布页手动下载',
+  'no-target': '找不到可替换的安装位置，请手动运行保留的安装包',
+  'bad-name': '保留的安装包文件名无法识别版本，请手动运行它',
+  'bad-package': '保留的安装包已损坏，请重新检查更新或去发布页下载',
+  'pending-write-failed': '写入更新凭据失败，请查看日志后重试',
+  'ipc-failed': '重试安装的请求没送达主进程，请再点一次',
+  'no-updater': '更新模块未就绪，请重启小V',
+  default: '重试安装失败，请查看日志或手动运行保留的安装包'
+})
 
 /** 复制文本：优先 navigator.clipboard，失败时用隐藏 textarea + execCommand 兜底 */
 async function copyText(text) {

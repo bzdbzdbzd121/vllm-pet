@@ -545,8 +545,10 @@ function registerIpc() {
   // 只读：最近一次失败详情 + 诊断文本（面板的「复制诊断信息」用）
   ipcMain.handle('update:failure', () => {
     const failure = updater?.getLastFailure?.()
-    if (!failure) return null
-    return { ...failure, diagnostics: buildDiagnostics(failure) }
+    // canRetryInstall 只汇报主进程已有的门禁结果（包在不在/版本够不够/是否忙碌），不由渲染层重算
+    const canRetryInstall = updater?.canRetryInstall?.() === true
+    if (!failure) return { canRetryInstall, diagnostics: null }
+    return { ...failure, canRetryInstall, diagnostics: buildDiagnostics(failure) }
   })
   ipcMain.on('settings:open', () => openSettingsWindow())
   ipcMain.on('window:click-through', (_e, v) => {
