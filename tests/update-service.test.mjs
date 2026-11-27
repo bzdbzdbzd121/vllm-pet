@@ -13,8 +13,17 @@ import { register } from 'node:module'
  * 纯函数单测与源码文本断言都抓不住。桩只替换 electron 的四个接口，其余全是真实代码。
  */
 
+const stubPaths = { exe: path.join(process.cwd(), 'vllm-pet'), userData: null }
+const stubCalls = { quit: 0 }
 const stub = {
-  app: { getVersion: () => '0.3.4', getPath: () => process.cwd() },
+  app: {
+    getVersion: () => '0.3.4',
+    isPackaged: true,
+    quit: () => {
+      stubCalls.quit += 1
+    },
+    getPath: (key) => (key === 'exe' ? stubPaths.exe : stubPaths.userData || tmpDir())
+  },
   dialog: { showMessageBox: async () => ({ response: 0 }) },
   shell: { openExternal: async () => {}, showItemInFolder: () => {} },
   net: {
@@ -41,14 +50,26 @@ stub.dialog.showMessageBox = async (_win, opts) => {
 }
 
 /** 造一个真实 UpdateService（userDataDir 隔离到临时目录） */
-function makeService({ userDataDir = tmpDir(), version = '0.3.4', downloadPolicy = null, onState = null } = {}) {
+function makeService({
+  userDataDir = tmpDir(),
+  version = '0.3.4',
+  downloadPolicy = null,
+  onState = null,
+  exe = null,
+  probeHost = null,
+  isPackaged = null
+} = {}) {
   dialogs = []
   dialogResponses = []
+  stubCalls.quit = 0
+  if (exe) stubPaths.exe = exe
+  stub.app.isPackaged = isPackaged === null ? true : isPackaged
   const checked = []
   const states = []
   const svc = new UpdateService({
     userDataDir,
     downloadPolicy,
+    probeHost,
     getVersion: () => version,
     getUpdateConfig: () => ({ autoCheck: true, lastCheckAt: 0 }),
     markCheckedAt: (ts) => checked.push(ts),
@@ -244,6 +265,8 @@ test('下载失败 503 → E_DL_HTTP_503，且点「重试」会登记重试请�
   const log = fs.readFileSync(svc.log.logPath, 'utf8')
   assert.match(log, /E_DL_HTTP_503/)
   assert.equal(svc._retryRequested, true, '重试请求必须被登记，由 check() 在守卫释放后执行')
+  // T3：失败详情要能「复制诊断信息」
+  assert.ok(dialogs[0].buttons.includes('复制诊断信息'), '失败详情缺“复制诊断信息”按钮')
 })
 
 /* ------------------------------------------------------------------ *
@@ -379,6 +402,9 @@ test('重要 3：提权被拒 → 清凭据停止自动重试，安装包保留'
   assert.equal(failure.retryable, false)
   assert.match(failure.detail, /自动重试已停止/)
   assert.ok(failure.pkgPath, '安装包路径仍要提供给用户手动安装')
+  // T1：停止自动安装后，建议必须改成“手动运行保留的安装包”
+  assert.match(failure.hint, /手动运行保留下来的安装包/)
+  assert.doesNotMatch(failure.hint, /重试安装/)
 })
 
 test('重要 3：安装包已不存在 → 清凭据停止自动重试', { timeout: 5000 }, async () => {
@@ -609,6 +635,17 @@ function seedUpdateDir(dir, { withPending = true } = {}) {
   return { updateDir, files }
 }
 
+/** 临时切换 platform 并 await 整个异步体（async 用例里必须用这个，否则第一个 await 后就还原了） */
+async function withPlatformAsync(platform, fn) {
+  const desc = Object.getOwnPropertyDescriptor(process, 'platform')
+  Object.defineProperty(process, 'platform', { value: platform, configurable: true })
+  try {
+    return await fn()
+  } finally {
+    Object.defineProperty(process, 'platform', desc)
+  }
+}
+
 /** 临时切换 platform（清理规则按平台分支）；仅同步体可用 */
 function withPlatform(platform, fn) {
   const desc = Object.getOwnPropertyDescriptor(process, 'platform')
@@ -721,4 +758,143 @@ test('C：POSIX 的换包脚本 apply-update.sh 不在清理范围', { timeout: 
   const { svc } = makeService({ userDataDir: dir })
   withPlatform(process.platform === 'win32' ? 'linux' : process.platform, () => svc.recover())
   assert.ok(fs.existsSync(posixScript), '已 spawn 的 POSIX 换包脚本不能被启动清理删掉')
+})
+
+/* ------------------------------------------------------------------ *
+ * 阶段 3：安装形态守卫 + 重试安装 + 托盘不回落
+ * ------------------------------------------------------------------ */
+
+const RELEASE = {
+  version: '9.9.9',
+  notes: '',
+  pageUrl: 'https://example.com/releases/latest',
+  assets: [{ name: 'vllm-pet.Setup.9.9.9.exe', url: 'https://example.com/p.exe', size: 4096 }]
+}
+
+test('阶段 3：便携版 → E_UNSUPPORTED_PORTABLE，不下载，只给发布页引导', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { svc } = makeService({ userDataDir: dir })
+  let fetchCalls = 0
+  stub.net.fetch = async () => {
+    fetchCalls += 1
+    return endlessStream()
+  }
+  const prev = process.env.PORTABLE_EXECUTABLE_FILE
+  process.env.PORTABLE_EXECUTABLE_FILE = '/tmp/portable/vllm-pet.exe'
+  try {
+    await svc._promptAndRun(RELEASE, '0.3.4')
+  } finally {
+    if (prev === undefined) delete process.env.PORTABLE_EXECUTABLE_FILE
+    else process.env.PORTABLE_EXECUTABLE_FILE = prev
+  }
+
+  assert.equal(fetchCalls, 0, '便携版不得开始下载')
+  assert.equal(svc.getLastFailure().code, 'E_UNSUPPORTED_PORTABLE')
+  assert.match(dialogs[0].detail, /便携版不支持自动更新/)
+  assert.match(dialogs[0].detail, /发布页|下载新版便携包/)
+  assert.match(fs.readFileSync(svc.log.logPath, 'utf8'), /E_UNSUPPORTED_PORTABLE/)
+})
+
+test('阶段 3：开发模式（未打包）→ E_UNSUPPORTED_DEV，不下载', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { svc } = makeService({ userDataDir: dir, isPackaged: false })
+  let fetchCalls = 0
+  stub.net.fetch = async () => {
+    fetchCalls += 1
+    return endlessStream()
+  }
+  await svc._promptAndRun(RELEASE, '0.3.4')
+  assert.equal(fetchCalls, 0)
+  assert.equal(svc.getLastFailure().code, 'E_UNSUPPORTED_DEV')
+  assert.match(dialogs[0].detail, /开发模式不支持自动更新/)
+})
+
+test('阶段 3：无法自替换的形态 → E_UNSUPPORTED_INSTALL（不再拿开发模式当兜底）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { svc } = makeService({ userDataDir: dir, exe: '/usr/bin/vllm-pet' })
+  await svc._promptAndRun(RELEASE, '0.3.4')
+  assert.equal(svc.getLastFailure().code, 'E_UNSUPPORTED_INSTALL')
+  assert.match(dialogs[0].detail, /当前安装形态不支持自动更新/)
+})
+
+test('阶段 3：有匹配资产但目标不可替换 → E_NO_ASSET 之外的情况要分开报', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  // AppImage 形态，但资产里没有 AppImage（只有 .exe）→ 无匹配资产
+  const { svc } = makeService({ userDataDir: dir, exe: '/opt/vllm-pet.AppImage' })
+  await svc._promptAndRun(RELEASE, '0.3.4')
+  assert.equal(svc.getLastFailure().code, 'E_NO_ASSET')
+  assert.match(dialogs[0].detail, /没有可用的安装包/)
+})
+
+test('阶段 3：重试安装——用保留的包重新暂存并请求退出（不依赖 pending）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const updateDir = path.join(dir, 'update')
+  fs.mkdirSync(updateDir, { recursive: true })
+  const pkg = path.join(updateDir, 'vllm-pet-9.9.9.exe')
+  fs.writeFileSync(pkg, 'MZ' + 'x'.repeat(64))
+  fs.mkdirSync(path.dirname(path.join(dir, 'app', 'vllm-pet.exe')), { recursive: true })
+  const { svc } = makeService({
+    userDataDir: dir,
+    exe: path.join(dir, 'app', 'vllm-pet.exe'),
+    probeHost: async () => true
+  })
+  // pending 已清（停止自动安装后的状态），只有 kept.json 里记着包
+  svc.log.writeKept([pkg])
+  assert.equal(svc.canRetryInstall(), true)
+
+  const result = await withPlatformAsync('win32', () => svc.retryInstall())
+  assert.equal(result.ok, true)
+  assert.equal(result.version, '9.9.9')
+  assert.equal(svc.getState().phase, 'staged')
+  assert.equal(stubCalls.quit, 1, '重试安装要立刻退出，由 before-quit 启动助手')
+
+  const pending = readPending(dir)
+  assert.equal(pending.version, '9.9.9')
+  assert.equal(pending.pkgPath, pkg)
+  assert.equal(pending.host, 'wscript', '探针通过 → 走 wscript 主路')
+  assert.ok(pending.scriptPath.startsWith(updateDir))
+  assert.equal(pending.committedAt, undefined, '等 prepareForQuit 才算提交')
+  assert.equal(svc.prepareForQuit(), true, '退出时能正常提交')
+})
+
+test('阶段 3：重试安装的前置条件不满足时给出明确 reason（不崩、不误退）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  // 没有保留包
+  const a = makeService({ userDataDir: dir, probeHost: async () => true })
+  assert.equal(a.svc.canRetryInstall(), false)
+  assert.deepEqual(await a.svc.retryInstall(), { ok: false, reason: 'pkg-missing' })
+  assert.equal(stubCalls.quit, 0)
+
+  // 有包但名字解不出版本
+  const updateDir = path.join(dir, 'update')
+  fs.mkdirSync(updateDir, { recursive: true })
+  const bad = path.join(updateDir, 'weird-package.exe')
+  fs.writeFileSync(bad, 'MZ')
+  a.svc.log.writeKept([bad])
+  withPlatform('win32', () => {
+    stubPaths.exe = path.join(dir, 'app', 'vllm-pet.exe')
+  })
+  const r2 = await withPlatformAsync('win32', () => a.svc.retryInstall())
+  assert.equal(r2.ok, false)
+  assert.equal(r2.reason, 'bad-name')
+  assert.equal(stubCalls.quit, 0)
+})
+
+test('阶段 3：忙碌期托盘项永远不会变回可点的「检查更新」', { timeout: 5000 }, async () => {
+  const { svc } = makeService()
+  const busy = [
+    ['CHECK_START', {}],
+    ['CHECK_FOUND', { version: '9.9.9' }],
+    ['DOWNLOAD_START', {}],
+    ['DOWNLOAD_PROGRESS', { received: 1, total: 10, bps: 1 }],
+    ['DOWNLOAD_DONE', {}],
+    ['STAGE_START', {}],
+    ['STAGE_DONE', {}],
+    ['COMMIT_START', {}]
+  ]
+  for (const [event, payload] of busy) {
+    svc._transition(event, payload)
+    const item = svc.trayItem()
+    assert.notEqual(item.action, 'check', `phase=${svc.getState().phase} 不该出现可点的检查更新`)
+  }
 })

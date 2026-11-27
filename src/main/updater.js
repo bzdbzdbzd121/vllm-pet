@@ -17,7 +17,7 @@
  * 安装阶段的成败只看版本：这个辅助式安装器成功路径不把退出码置 0，失败路径是裸 Quit（不赋码），
  * 所以「退出码 0 = 成功」会误判。判定逻辑在 shared/update-recovery.js（纯函数，可 100% 单测）。
  */
-import { app, dialog, shell, net } from 'electron'
+import { app, dialog, shell, net, clipboard } from 'electron'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -35,6 +35,7 @@ import {
   spawnPlanFor,
   resolveHelperHost,
   stagedPackageName,
+  versionFromPackageName,
   helperScriptName,
   probeScriptName,
   wscriptPath,
@@ -91,7 +92,8 @@ export class UpdateService {
     parentWindow,
     log,
     userDataDir,
-    downloadPolicy = null
+    downloadPolicy = null,
+    probeHost = null
   } = {}) {
     this.repo = repo
     this.getVersion = getVersion || (() => app.getVersion())
@@ -102,6 +104,8 @@ export class UpdateService {
     this.log = log || new UpdateLog({ userDataDir: userDataDir || app.getPath('userData') })
     /** 下载策略覆盖（仅测试/真机验证用；null = 用 download.js 的默认策略） */
     this.downloadPolicy = downloadPolicy
+    /** 宿主探针覆盖（仅测试用）：返回 boolean，替代真实 spawn wscript */
+    this.probeHost = probeHost
     this.state = createUpdateState({ logPath: this.log.logPath })
     /** 已暂存、等退出时安装的更新（Windows 侧才有回执协议） */
     this._staged = null
@@ -241,7 +245,10 @@ export class UpdateService {
     this._lastFailure = {
       code: info.code,
       title: info.title,
-      hint: info.hint,
+      // T1：重试已停止，就不能再沿用「点重试安装」的通用建议
+      hint: keptPkg
+        ? `自动重试已停止：请手动运行保留下来的安装包（${path.basename(keptPkg)}），或重新点「检查更新」`
+        : '自动重试已停止：请重新点「检查更新」，或去发布页手动下载',
       retryable: false,
       detail: [detail, `自动重试已停止（${reason}）`].filter(Boolean).join(' | '),
       logPath: this.log.logPath,
@@ -249,6 +256,82 @@ export class UpdateService {
     }
     this._transition('FAIL', { errorCode: info.code })
     return this._lastFailure
+  }
+
+  /** 是否有可复用的保留安装包（托盘/面板「重试安装」入口用） */
+  canRetryInstall() {
+    return !this._staged && !!this._keptPackage()
+  }
+
+  /** 取一个真实存在的保留安装包路径（kept.json 优先，其次本次会话的失败记录） */
+  _keptPackage() {
+    const candidates = [...this.log.readKept(), this._lastFailure?.pkgPath].filter(Boolean)
+    for (const candidate of candidates) {
+      try {
+        if (fs.existsSync(candidate)) return candidate
+      } catch {
+        /* 忽略无法访问的路径 */
+      }
+    }
+    return null
+  }
+
+  /**
+   * 「重试安装」：用保留的安装包重新暂存并立即退出安装。
+   * 不依赖已清掉的 pending（§9 T2）：版本号从文件名反解，凭据与助手脚本重新生成。
+   * @returns {Promise<{ ok: boolean, reason?: string, phase?: string, version?: string }>}
+   */
+  async retryInstall() {
+    if (this._staged) return { ok: true, reason: 'already-staged', phase: this.state.phase }
+    const pkgPath = this._keptPackage()
+    if (!pkgPath) return { ok: false, reason: 'pkg-missing' }
+    if (process.platform !== 'win32') return { ok: false, reason: 'unsupported-platform' }
+    const formBlock = this._formGuard()
+    if (formBlock) return { ok: false, reason: 'unsupported-form', code: formBlock.code }
+    const target = this._installTarget()
+    if (!target || target.kind !== 'win-nsis') return { ok: false, reason: 'no-target' }
+    const version = versionFromPackageName(path.basename(pkgPath))
+    if (!version) return { ok: false, reason: 'bad-name', pkgPath }
+    try {
+      this._assertExecutable(pkgPath)
+    } catch (err) {
+      return { ok: false, reason: 'bad-package', code: err?.code || E.VERIFY_MAGIC, pkgPath }
+    }
+
+    const updateDir = this.log.updateDir
+    fs.mkdirSync(updateDir, { recursive: true })
+    const now = new Date()
+    const scriptPath = path.join(updateDir, helperScriptName(process.pid, now))
+    const waitMaxSec = watchdogSec('VLLM_PET_UPDATE_WAIT_WATCHDOG_MS', HELPER_WAIT_MAX_SEC)
+    const installMaxSec = watchdogSec('VLLM_PET_UPDATE_INSTALL_WATCHDOG_MS', HELPER_INSTALL_MAX_SEC)
+    fs.writeFileSync(scriptPath, buildWindowsHelperScript({ waitMaxSec, installMaxSec }), 'ascii')
+    const probeOk = this.probeHost ? await this.probeHost() : await this._probeScriptHost(updateDir, now)
+    const { host, degraded } = resolveHelperHost({ platform: process.platform, probeOk })
+    const pending = {
+      version,
+      pkgPath,
+      targetExe: target.path,
+      host,
+      scriptPath,
+      logPath: this.log.helperLogPath,
+      resultPath: this.log.resultPath,
+      waitMaxSec,
+      installMaxSec,
+      degraded,
+      createdAt: now.toISOString(),
+      attempts: 1
+    }
+    this.log.clearResult()
+    if (!this.log.writePending(pending)) return { ok: false, reason: 'pending-write-failed' }
+    this._staged = { ...pending, kind: 'win-nsis' }
+    this._commitStarted = false
+    this._transition('RESTORE_STAGED', { version })
+    this.log.append('stage', '重试安装：复用保留的安装包', {
+      fields: `pkg=${path.basename(pkgPath)} host=${host} degraded=${degraded}`
+    })
+    // 立刻退出 → before-quit → prepareForQuit() 启动助手
+    app.quit()
+    return { ok: true, phase: this.state.phase, version }
   }
 
   /**
@@ -414,23 +497,33 @@ export class UpdateService {
 
   /** 对话框 + 分发到下载流程（检查阶段之外的部分不该长在 check 里） */
   async _promptAndRun(release, current) {
-    const target = this._installTarget()
+    // 形态守卫先于选包：便携版/开发模式必须显式拒绝并给引导，不能靠“找不到目标”隐式失败
+    const formBlock = this._formGuard()
+    const target = formBlock ? null : this._installTarget()
     const asset = target && pickAsset(release.assets, process.platform, process.arch)
     const notes = release.notes.trim().slice(0, 400)
     const detail = `当前版本：v${current}\n最新版本：v${release.version}${notes ? `\n\n${notes}` : ''}`
 
     if (!target || !asset) {
-      // 阶段 3 会把「便携版 / 开发模式」拆成独立码；本阶段只保证不静默下载 + 引导发布页
-      const code = asset ? E.UNSUPPORTED_DEV : E.NO_ASSET
+      // 码的优先级：形态守卫 > 没有匹配资产 > 其他无法自替换的形态（中性码，不拿开发模式当兜底）
+      const code = formBlock ? formBlock.code : !target ? E.UNSUPPORTED_INSTALL : E.NO_ASSET
       const info = errorInfo(code)
       this.log.append('select', info.title, {
         code,
-        fields: `target=${target ? target.kind : 'none'} asset=${asset ? asset.name : 'none'}`
+        fields: [
+          `target=${target ? target.kind : 'none'}`,
+          `asset=${asset ? asset.name : 'none'}`,
+          formBlock?.detail
+        ]
+          .filter(Boolean)
+          .join(' ')
       })
+      this._lastFailure = this._failureOf(info)
       const choice = await this._ask(
         `发现新版本 v${release.version}`,
-        `${detail}\n\n${info.title}：请前往发布页手动下载安装。`,
-        ['前往下载', '稍后提醒']
+        `${detail}\n\n${info.title}：${info.hint}`,
+        ['前往下载', '稍后提醒'],
+        { cancelIndex: 1 }
       )
       if (choice === 0) await shell.openExternal(release.pageUrl)
       this._transition('RESET')
@@ -498,6 +591,28 @@ export class UpdateService {
   }
 
   /**
+   * 安装形态守卫（方案 §4.6 / §5.3）：在选包与下载之前判定。
+   * 便携版运行的是 %TEMP% 里解包的 vllm-pet.exe——映像名与安装版完全相同，靠文件名分辨不了，
+   * 所以必须用 electron-builder 注入的环境变量判定；否则会「下载 182 MiB 后静默转成安装版」。
+   * 开发模式（未打包）显式拒绝，避免把开发者机器卷进更新流程。
+   * @returns {{ code: string, detail: string }|null}
+   */
+  _formGuard() {
+    const portableFile = process.env.PORTABLE_EXECUTABLE_FILE || ''
+    const portableDir = process.env.PORTABLE_EXECUTABLE_DIR || ''
+    if (portableFile || portableDir) {
+      return {
+        code: E.UNSUPPORTED_PORTABLE,
+        detail: `portableFile=${portableFile || '-'} portableDir=${portableDir || '-'}`
+      }
+    }
+    if (app.isPackaged === false) {
+      return { code: E.UNSUPPORTED_DEV, detail: 'app.isPackaged=false' }
+    }
+    return null
+  }
+
+  /**
    * 当前安装形态与可替换目标；不可自更新（开发模式 / Windows 便携版 / 系统包装如 deb）返回 null
    * @returns {{ kind: 'mac-app'|'win-nsis'|'linux-appimage', path: string }|null}
    */
@@ -510,8 +625,7 @@ export class UpdateService {
       return null
     }
     if (process.platform === 'win32') {
-      // NSIS 默认装在 ...\Programs\vllm-pet\vllm-pet.exe；便携版文件名带版本号，排除
-      // 注：形态守卫（便携版 / 开发模式显式拒绝）属阶段 3，本阶段维持既有判定
+      // NSIS 默认装在 ...\Programs\vllm-pet\vllm-pet.exe（便携版已由 _formGuard 拦在前一层）
       return /^vllm-pet\.exe$/i.test(path.basename(exe)) ? { kind: 'win-nsis', path: exe } : null
     }
     if (process.platform === 'linux') {
@@ -759,6 +873,12 @@ export class UpdateService {
       throw new Error('安装包内容不完整')
     }
     const backup = path.join(os.homedir(), '.Trash', `vllm-pet-${this.getVersion()}-${Date.now()}.app`)
+    // 解压并校验完毕后 zip 就没用了：留着白占 ~180 MB（阶段 2 审查遗留）
+    try {
+      fs.rmSync(zipPath, { force: true })
+    } catch {
+      /* 删不掉不影响换包（脚本只用解压出来的 newApp） */
+    }
     const scriptPath = path.join(this.log.updateDir, 'apply-update.sh')
     fs.writeFileSync(scriptPath, buildApplyScript({ relaunch: 'open' }), { mode: 0o755 })
     // 平台差异：macOS/Linux 仍是「暂存即启动」（方案 §3.6，本阶段不动）
@@ -786,7 +906,7 @@ export class UpdateService {
     // 脚本正文纯 ASCII、无路径：所有值走命令行参数（规避中文路径按 OEM 代码页读取的整类故障）
     fs.writeFileSync(scriptPath, buildWindowsHelperScript({ waitMaxSec, installMaxSec }), 'ascii')
 
-    const probeOk = await this._probeScriptHost(updateDir, now)
+    const probeOk = this.probeHost ? await this.probeHost() : await this._probeScriptHost(updateDir, now)
     const { host, degraded } = resolveHelperHost({ platform: process.platform, probeOk })
 
     const pending = {
@@ -1089,10 +1209,16 @@ export class UpdateService {
       ...(pkgPath ? [`保留的安装包：${pkgPath}`] : []),
       `日志：${this.log.logPath}`
     ]
-    const buttons = info.retryable ? ['重试', '打开日志文件夹', '关闭'] : ['打开日志文件夹', '关闭']
+    const buttons = info.retryable
+      ? ['重试', '复制诊断信息', '打开日志文件夹', '关闭']
+      : ['复制诊断信息', '打开日志文件夹', '关闭']
     const choice = await this._ask('更新失败', lines.join('\n'), buttons)
     const picked = buttons[choice]
     if (picked === '重试') return 'retry'
+    if (picked === '复制诊断信息') {
+      clipboard.writeText(this._diagnosticsText(info, { pkgPath }))
+      return 'copy-diag'
+    }
     if (picked === '打开日志文件夹') {
       shell.showItemInFolder(this.log.logPath)
       return 'open-log'
@@ -1127,6 +1253,22 @@ export class UpdateService {
         noLink: true
       })
       .then((r) => r.response)
+  }
+
+  /** 诊断文本（码 + 详情 + 版本 + 日志路径），供「复制诊断信息」使用 */
+  _diagnosticsText(info, { pkgPath = null } = {}) {
+    return [
+      'vLLM Pet 更新诊断',
+      `版本：v${this.getVersion()}`,
+      `平台：${process.platform}-${process.arch}`,
+      `错误码：${info.code}（${info.title}）`,
+      info.detail ? `诊断：${info.detail}` : null,
+      pkgPath ? `保留的安装包：${pkgPath}` : null,
+      `日志：${this.log.logPath}`,
+      `时间：${new Date().toISOString()}`
+    ]
+      .filter(Boolean)
+      .join('\n')
   }
 
   _info(message, detail, isError = false) {

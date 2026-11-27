@@ -149,6 +149,11 @@ export class SettingsPanel {
       <div class="section">⬆️ 更新</div>
       <div class="check"><input type="checkbox" name="autoUpdate" ${config.update?.autoCheck !== false ? 'checked' : ''}><span>启动时自动检查更新</span></div>
       <button class="btn-update" type="button" ${this.bridge ? '' : 'disabled'}>检查更新</button>
+      <div class="update-row" style="display:flex;gap:8px;margin-top:6px">
+        <button class="btn-retry-install" type="button" hidden ${this.bridge ? '' : 'disabled'}>🔁 重试安装</button>
+        <button class="btn-open-log" type="button" ${this.bridge ? '' : 'disabled'}>打开日志文件夹</button>
+        <button class="btn-copy-diag" type="button" ${this.bridge ? '' : 'disabled'}>复制诊断信息</button>
+      </div>
       <div class="update-status" data-update-status hidden style="margin-top:8px;color:#9fc0c9;font-size:12px;line-height:1.5;white-space:pre-line"></div>
       ${this.bridge ? '' : '<div class="hint">浏览器预览模式不支持检查更新</div>'}
 
@@ -183,6 +188,28 @@ export class SettingsPanel {
           btn.textContent = '检查更新'
           btn.disabled = false
         })
+    })
+    el.querySelector('.btn-open-log')?.addEventListener('click', () => {
+      Promise.resolve(this.bridge?.openUpdateLog?.()).catch(() => {})
+    })
+    el.querySelector('.btn-copy-diag')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget
+      const failure = await Promise.resolve(this.bridge?.getUpdateFailure?.()).catch(() => null)
+      const text = failure?.diagnostics || this._diagFallback()
+      const ok = await copyText(text)
+      const label = btn.textContent
+      btn.textContent = ok ? '已复制 ✓' : '复制失败'
+      setTimeout(() => {
+        btn.textContent = label
+      }, 1200)
+    })
+    el.querySelector('.btn-retry-install')?.addEventListener('click', () => {
+      Promise.resolve(this.bridge?.retryInstall?.()).then((res) => {
+        // 成功时主进程会主动退出安装；失败就再弹一次详情（由托盘/主进程负责文案）
+        if (res && res.ok === false && res.reason === 'pkg-missing') {
+          this.renderUpdateState({ ...(this._lastState || {}), phase: PHASE.FAILED, errorCode: 'E_STAGE_FAIL' })
+        }
+      })
     })
     // 更新状态订阅：本阶段只用于显示阶段与失败详情（含错误码与日志路径）
     this._offUpdate = this.bridge?.onUpdateState?.((state) => this.renderUpdateState(state))
@@ -245,8 +272,12 @@ export class SettingsPanel {
    */
   renderUpdateState(state) {
     if (!state || !state.phase) return
+    this._lastState = state
     const el = this.el?.querySelector('[data-update-status]')
     const btn = this.el?.querySelector('.btn-update')
+    // 「重试安装」只在失败态出现（就绪/下载中都不该有第二条安装路径）
+    const retryBtn = this.el?.querySelector('.btn-retry-install')
+    if (retryBtn) retryBtn.hidden = state.phase !== PHASE.FAILED
     const downloading = state.phase === PHASE.DOWNLOADING
     if (btn) {
       const pct =
@@ -272,6 +303,20 @@ export class SettingsPanel {
     el.textContent = parts.join('\n')
   }
 
+  /** 主进程拿不到失败详情时的兜底诊断（只有状态对象里的字段） */
+  _diagFallback() {
+    const st = this._lastState || {}
+    return [
+      'vLLM Pet 更新诊断',
+      `阶段：${phaseText(st.phase)}`,
+      st.version ? `版本：v${st.version}` : null,
+      st.errorCode ? `错误码：${st.errorCode}` : null,
+      st.logPath ? `日志：${st.logPath}` : null
+    ]
+      .filter(Boolean)
+      .join('\n')
+  }
+
   close() {
     // 解订阅，避免面板关闭后回调往已移除的节点上写
     this._offUpdate?.()
@@ -291,6 +336,35 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]))
+}
+
+
+
+/** 复制文本：优先 navigator.clipboard，失败时用隐藏 textarea + execCommand 兜底 */
+async function copyText(text) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    /* 落到下面的兜底 */
+  }
+  try {
+    if (typeof document === 'undefined') return false
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.opacity = '0'
+    document.body.appendChild(ta)
+    ta.select()
+    const ok = document.execCommand?.('copy') === true
+    document.body.removeChild(ta)
+    return ok
+  } catch {
+    return false
+  }
 }
 
 /** 速率显示：1.2 MB/s / 340 KB/s */

@@ -16,6 +16,8 @@ export const E = Object.freeze({
   NO_ASSET: 'E_NO_ASSET',
   UNSUPPORTED_PORTABLE: 'E_UNSUPPORTED_PORTABLE',
   UNSUPPORTED_DEV: 'E_UNSUPPORTED_DEV',
+  // 中性兑底：deb / 系统包装 / 其他无法自替换的形态（不把开发模式当成通用兑底）
+  UNSUPPORTED_INSTALL: 'E_UNSUPPORTED_INSTALL',
   NO_WRITE_PERM: 'E_NO_WRITE_PERM',
   DISK_LOW: 'E_DISK_LOW',
   DL_CONNECT_TIMEOUT: 'E_DL_CONNECT_TIMEOUT',
@@ -49,6 +51,7 @@ const TABLE = {
   [E.NO_ASSET]: { phase: 'select', title: '没有可用的安装包', hint: '去发布页手动下载', retryable: false },
   [E.UNSUPPORTED_PORTABLE]: { phase: 'select', title: '便携版不支持自动更新', hint: '去发布页下载新版便携包并替换', retryable: false },
   [E.UNSUPPORTED_DEV]: { phase: 'select', title: '开发模式不支持自动更新', hint: '请用打包后的安装版验证更新流程', retryable: false },
+  [E.UNSUPPORTED_INSTALL]: { phase: 'select', title: '当前安装形态不支持自动更新', hint: '去发布页下载对应安装包并手动安装', retryable: false },
   [E.NO_WRITE_PERM]: { phase: 'select', title: '没有写入权限', hint: '手动下载安装，或以管理员身份安装到可写目录', retryable: false },
   [E.DISK_LOW]: { phase: 'precheck', title: '磁盘空间不足', hint: '清理磁盘后重试', retryable: true },
   [E.DL_CONNECT_TIMEOUT]: { phase: 'download', title: '连接下载服务器超时', hint: '重试', retryable: true },

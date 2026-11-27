@@ -49,6 +49,12 @@ contextBridge.exposeInMainWorld('vllmPet', {
   checkUpdate: () => ipcRenderer.invoke('update:check'),
   // 取消下载：只在 downloading 生效，其它阶段主进程返回 { ok: false, reason }
   cancelUpdate: () => ipcRenderer.invoke('update:cancel'),
+  // 用保留的安装包重试安装（拉起助手并退出）
+  retryInstall: () => ipcRenderer.invoke('update:retry-install'),
+  // 在系统文件管理器中定位更新日志
+  openUpdateLog: () => ipcRenderer.invoke('update:open-log'),
+  // 只读：最近一次失败详情 + 诊断文本
+  getUpdateFailure: () => ipcRenderer.invoke('update:failure'),
   // 更新状态推送（单一状态源：阶段、版本、进度、错误码、日志路径）
   onUpdateState: (cb) => {
     const listener = (_event, state) => cb(state)

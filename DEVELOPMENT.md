@@ -60,12 +60,12 @@ sglang serv ┘         src/main/poller-service.js                       state-m
 ```
 src/main/main.js            主进程装配：窗口/托盘/IPC/冒烟截图/windowSize()
 src/main/poller-service.js  轮询 + 状态推导（_everConnected 决定是否报 offline）
-src/main/updater.js         自我更新主流程：检查 GitHub Release → 对话框 → 下载替换重启（mac 一键，win/linux 跳发布页）
+src/main/updater.js         自我更新主流程：检查 → 形态守卫 → 下载/校验 → 暂存 → 退出时提交 → 启动恢复（见"自我更新"一节）
 src/main/download.js        下载（带进度）与 zip 解压（ditto/unzip），无 Electron 依赖可单测
 src/main/config-store.js    config.json 读写与默认值（深合并）
 src/main/preload.cjs        contextBridge 暴露 window.vllmPet（CommonJS）
 src/shared/status-core.js   ★ 纯函数，零依赖零副作用，主进程/渲染层/测试三方共用
-src/shared/update-core.js   ★ 更新相关纯函数：版本比较 / pickAsset 选包 / 守护脚本模板
+src/shared/update-core.js   ★ 更新相关纯函数：版本比较 / pickAsset 选包（安装器名+架构过滤）/ 助手与换包脚本模板
 src/renderer/robot/pet.js   PetView：挂载 SVG、切视觉状态、缩放、庆祝闪光
 src/renderer/robot/robot.css 全部动画与状态样式（.st-* / .fx-* / .r-*）
 src/renderer/status/state-machine.js  快照 → 视觉状态（含 stateMap、睡觉计时）
@@ -462,6 +462,42 @@ sleep 2 && pkill -f "mock-vllm.mjs --port 18099" && sleep 9
 **做新皮肤**：读 [src/renderer/skins/README.md](src/renderer/skins/README.md)；
 SVG class 钩子表以它为准。改 `default-robot/robot.svg` 的结构（新增/改名 class）时，
 必须同步更新该 README 的钩子表。
+
+## 自我更新：实现与验证现状
+
+更新链路集中在 `src/main/updater.js`（流程/状态机/形态守卫）、`src/main/download.js`（下载层）、
+`src/shared/update-{core,errors,state,recovery}.js`（纯函数，可 100% 单测）、`src/main/update-log.js`
+（日志与跨进程凭据）。
+
+**一次更新的顺序（Windows）**
+1. 检查：`net.fetch` 拉 Release（15 秒超时；自动检查 6 小时节流）；失败按码分类，自动检查失败只写日志。
+2. 形态守卫：`PORTABLE_EXECUTABLE_FILE`/`PORTABLE_EXECUTABLE_DIR` ⇒ `E_UNSUPPORTED_PORTABLE`；
+   `app.isPackaged === false` ⇒ `E_UNSUPPORTED_DEV`；其余不可自替换形态 ⇒ `E_UNSUPPORTED_INSTALL`。
+3. 选包：`pickAsset` 只接受 NSIS 安装器名（含 Setup/Install、排除便携版命名、架构标记必须匹配），
+   **不再回退到任意 `.exe`**。
+4. 下载：三层超时（连接 20s / 停滞 30s / 总上限 max(10min, 体积÷100KiB/s)）、写 `.part`、体积校验后
+   `rename`、可重试错误退避重试 2 次、`If-Range` 断点续传；取消（仅下载期）返回 `E_CANCELLED`。
+5. 暂存：Windows 只写 `pending.json` 与 VBS 脚本（**不启动**）；macOS 解压并删除 zip；Linux 换包脚本。
+6. 提交：`before-quit` → `prepareForQuit()` 写 `committedAt`、启动助手（`wscript` 或降级直拉安装器）。
+7. 恢复：启动时 `recover()` 读 `pending/result` 判定——版本相等/更高 ⇒ ok 清场；未提交 ⇒ `staged`；
+   其余按 `decideRecovery` 归因；提权被拒/包缺失/重试 3 次 ⇒ 停止自动安装（清凭据、登记 `kept.json`、
+   保留安装包、`retryable=false`）。
+
+**状态与界面**：`src/shared/update-state.js` 是唯一状态源（托盘、面板、日志都读它）；下载期托盘项可点
+"✖ 取消更新"、失败态出现"🔁 重试安装"、就绪态显示"退出时安装"。设置面板另外提供"打开日志文件夹"与
+"复制诊断信息"（`update:failure` 只读 IPC）。
+
+**测试**：`tests/download.test.mjs`（下载层行为，全部注入毫秒级超时）、`tests/update-service.test.mjs`
+（用 `tests/helpers/electron-stub.mjs` 真跑 updater）、其余为纯函数/接线测试。任何用例都不允许真实等待。
+
+**已知限制与未验证项**
+- **取消只覆盖下载阶段**：就绪之后（含"退出时安装"）不可取消——安装阶段杀安装器有把应用弄坏的真实风险。
+
+- Windows 真机未验证（矩阵在方案 §5.4：V1–V24），CI 只保证构建通过；`--updated`/`--force-run` 的
+  真实语义、`/S` 静默升级、提权行为都需真机确认。
+- 便携版判定依赖 electron-builder 注入的两个环境变量（打包配置不改）。
+- macOS/Linux 仍是"暂存即启动"换包脚本，没有 pending/result 回执与版本核验；脚本硬化列入后续项。
+- `pickAsset` 的架构过滤当前是 no-op（线上是通用安装器），拆架构发布会改变这一前提。
 
 ## 7. 当前边界与后续方向（已知未做）
 

@@ -5,7 +5,19 @@
  *   VLLM_PET_DEV=1    加载 vite dev server（http://localhost:5173/pet.html）
  *   VLLM_PET_SMOKE=1  冒烟模式：临时 userData、隐藏窗口、截图后自动退出
  */
-import { app, BrowserWindow, Tray, Menu, ipcMain, screen, nativeImage, powerMonitor, dialog, shell } from 'electron'
+import {
+  app,
+  BrowserWindow,
+  Tray,
+  Menu,
+  ipcMain,
+  screen,
+  nativeImage,
+  powerMonitor,
+  dialog,
+  shell,
+  clipboard
+} from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -234,7 +246,7 @@ function rebuildTrayMenu() {
   const config = store.load()
   const menu = Menu.buildFromTemplate([
     { label: '⚙️ 打开设置', click: () => openSettingsWindow() },
-    updateMenuItem(),
+    ...updateMenuItems(),
     { type: 'separator' },
     {
       label: '窗口置顶',
@@ -273,19 +285,35 @@ function rebuildTrayMenu() {
  * 托盘里的更新项：完全由 updater 的状态对象算出（取代旧的 progressText 旁路），
  * 所以「检查中 / 下载中 / 已就绪 / 失败」不会各自说一套。
  */
-function updateMenuItem() {
+function updateMenuItems() {
   const item = updater?.trayItem?.() || { label: '🔄 检查更新', enabled: false, action: 'none' }
+  const items = []
   if (item.action === 'details') {
-    return { label: item.label, enabled: true, click: () => showUpdateFailure() }
-  }
-  if (item.action === 'cancel') {
+    items.push({ label: item.label, enabled: true, click: () => showUpdateFailure() })
+  } else if (item.action === 'cancel') {
     // 下载期可点：中止请求 → 下载层清 .part → 状态复位（就绪之后不提供取消）
-    return { label: item.label, enabled: true, click: () => updater.cancel() }
+    items.push({ label: item.label, enabled: true, click: () => updater.cancel() })
+  } else if (item.action === 'check') {
+    items.push({
+      label: item.label,
+      enabled: true,
+      click: () => updater.check({ manual: true }).catch(() => {})
+    })
+  } else {
+    items.push({ label: item.label, enabled: false })
   }
-  if (item.action === 'check') {
-    return { label: item.label, enabled: true, click: () => updater.check({ manual: true }).catch(() => {}) }
+  // 有保留的安装包（停止自动安装后）才出现「重试安装」；就绪/安装中不出现
+  if (updater?.canRetryInstall?.()) {
+    items.push({
+      label: '🔁 重试安装（用保留的安装包）',
+      click: () => {
+        updater.retryInstall().then((res) => {
+          if (!res?.ok) showUpdateFailure()
+        })
+      }
+    })
   }
-  return { label: item.label, enabled: false }
+  return items
 }
 
 /** 失败详情：原因 + 建议 + 安装包路径 + 日志路径（退出码只作诊断字段） */
@@ -303,18 +331,37 @@ function showUpdateFailure() {
   ]
     .filter(Boolean)
     .join('\n')
+  const buttons = ['复制诊断信息', '打开日志文件夹', '关闭']
   dialog
     .showMessageBox(settingsWin || win || undefined, {
       type: 'warning',
       message: `更新失败：${failure.title}（${failure.code}）`,
       detail,
-      buttons: ['打开日志文件夹', '关闭'],
+      buttons,
       noLink: true
     })
     .then((r) => {
-      if (r.response === 0 && failure.logPath) shell.showItemInFolder(failure.logPath)
+      const picked = buttons[r.response]
+      if (picked === '复制诊断信息') clipboard.writeText(buildDiagnostics(failure))
+      else if (picked === '打开日志文件夹' && failure.logPath) shell.showItemInFolder(failure.logPath)
     })
     .catch(() => {})
+}
+
+/** 诊断文本：码 + 详情 + 版本 + 日志路径（「复制诊断信息」与面板共用） */
+function buildDiagnostics(failure) {
+  return [
+    `vLLM Pet 更新诊断`,
+    `版本：v${app.getVersion()}`,
+    `平台：${process.platform}-${process.arch}`,
+    `错误码：${failure.code} ${failure.title ? `（${failure.title}）` : ''}`,
+    failure.detail ? `诊断：${failure.detail}` : null,
+    failure.pkgPath ? `保留的安装包：${failure.pkgPath}` : null,
+    `日志：${failure.logPath}`,
+    `时间：${new Date().toISOString()}`
+  ]
+    .filter(Boolean)
+    .join('\n')
 }
 
 /** 更新状态变化：重建托盘（文案真变才重建）+ 推给设置面板 + 失败时弹一次托盘气泡 */
@@ -486,6 +533,21 @@ function registerIpc() {
   ipcMain.handle('update:check', () => updater?.check({ manual: true }))
   // 取消只作用于下载阶段；其它阶段返回 { ok: false, reason }（界面据此不提供取消）
   ipcMain.handle('update:cancel', () => updater?.cancel() || { ok: false, reason: 'no-updater' })
+  // 用保留的安装包重试安装（拉起助手并退出）
+  ipcMain.handle('update:retry-install', () => updater?.retryInstall() || { ok: false, reason: 'no-updater' })
+  // 在系统文件管理器中定位日志
+  ipcMain.handle('update:open-log', () => {
+    const logPath = updater?.log?.logPath
+    if (!logPath) return { ok: false, reason: 'no-log' }
+    shell.showItemInFolder(logPath)
+    return { ok: true, logPath }
+  })
+  // 只读：最近一次失败详情 + 诊断文本（面板的「复制诊断信息」用）
+  ipcMain.handle('update:failure', () => {
+    const failure = updater?.getLastFailure?.()
+    if (!failure) return null
+    return { ...failure, diagnostics: buildDiagnostics(failure) }
+  })
   ipcMain.on('settings:open', () => openSettingsWindow())
   ipcMain.on('window:click-through', (_e, v) => {
     store.save({ window: { clickThrough: !!v } })

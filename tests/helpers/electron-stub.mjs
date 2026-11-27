@@ -13,6 +13,7 @@ export const app = stub.app || {
 }
 export const dialog = stub.dialog || { showMessageBox: async () => ({ response: 0 }) }
 export const shell = stub.shell || { openExternal: async () => {}, showItemInFolder: () => {} }
+export const clipboard = stub.clipboard || { writeText: () => {} }
 export const net = stub.net || {
   fetch: async () => {
     throw new Error('net.fetch 未注入')

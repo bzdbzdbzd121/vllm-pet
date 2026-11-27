@@ -68,6 +68,12 @@ export function parseRelease(json) {
 /**
  * 按平台/架构从资产列表挑选下载包。
  * macOS 选自更新用的 zip；Windows 选 NSIS 安装包；Linux 选 AppImage。
+ *
+ * Windows 侧的三条约束（阶段 3 收紧）：
+ *   1. **不得**回退到「任意 `.exe`」：便携版也是 `.exe`，兜底会把便携用户静默转成安装版；
+ *   2. 显式排除便携版命名（`vllm-pet-<ver>.exe`、文件名含 portable）；
+ *   3. 防御性架构过滤：名字里带架构标记时必须与本机架构一致（无标记 = 通用安装器，双方都能用）。
+ *      当前发布形态是一个通用安装器，所以这条现在是 no-op，为将来拆架构做准备。
  * @returns {{ name: string, url: string, size: number }|null}
  */
 export function pickAsset(assets, platform, arch) {
@@ -79,7 +85,7 @@ export function pickAsset(assets, platform, arch) {
       : find((n) => n.endsWith('-mac.zip') && !n.includes('arm64'))
   }
   if (platform === 'win32') {
-    return find((n) => n.endsWith('.exe') && /setup/i.test(n)) || find((n) => n.endsWith('.exe'))
+    return find((n) => isWindowsInstallerName(n) && assetMatchesArch(n, arch))
   }
   if (platform === 'linux') {
     return arch === 'arm64'
@@ -87,6 +93,28 @@ export function pickAsset(assets, platform, arch) {
       : find((n) => n.endsWith('.AppImage') && !n.includes('arm64'))
   }
   return null
+}
+
+/** 便携版文件名：`vllm-pet-0.3.5.exe` / `vllm-pet.0.3.5.exe`（无 Setup 字样）与含 portable 的名字 */
+export function isPortableAssetName(name) {
+  const n = String(name || '')
+  return /portable/i.test(n) || /^vllm-pet[-.]\d+\.\d+\.\d+.*\.exe$/i.test(n)
+}
+
+/** NSIS 安装器：`.exe` + Setup/Install 字样，且不是便携版命名 */
+export function isWindowsInstallerName(name) {
+  const n = String(name || '')
+  return n.toLowerCase().endsWith('.exe') && /setup|install/i.test(n) && !isPortableAssetName(n)
+}
+
+/** 名字里明确写了架构时必须匹配（无标记视为通用包） */
+function assetMatchesArch(name, arch) {
+  const n = String(name || '').toLowerCase()
+  const isArm64 = n.includes('arm64') || n.includes('aarch64')
+  const isX64 = /(^|[^a-z])x64([^a-z]|$)/.test(n) || n.includes('amd64') || n.includes('x86_64')
+  if (isArm64 && isX64) return false // 名字同时出现两种架构：当作无法判定，不选
+  if (arch === 'arm64') return !isX64
+  return !isArm64
 }
 
 /**
@@ -113,6 +141,7 @@ export function buildApplyScript({ relaunch = 'open' } = {}) {
     ...relaunchLines,
     'else',
     '  mv "$BACKUP" "$BUNDLE" # 换入失败则回滚',
+    '  rm -f "$NEW_APP" # 半残的新包不能留着，否则下次会被当可用更新',
     'fi',
     'exit 0',
     ''
@@ -127,6 +156,13 @@ export function buildApplyScript({ relaunch = 'open' } = {}) {
 export function stagedPackageName(version, ext) {
   const v = parseVersion(version)?.join('.') || String(version || '').replace(/^v/i, '')
   return `vllm-pet-${v}.${ext}`
+}
+
+/** 从暂存文件名反解版本号（`vllm-pet-0.3.5.exe` → `0.3.5`），供「重试安装」不依赖 pending */
+export function versionFromPackageName(name) {
+  // 不锚定行首：容忍传入完整路径（dev/日志里更常见）
+  const m = /vllm-pet[-.](\d+\.\d+\.\d+)/i.exec(String(name || ''))
+  return m ? m[1] : null
 }
 
 /** `20261126T075812` —— 便于人读、排序、无非法文件名字符 */

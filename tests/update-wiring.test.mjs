@@ -149,6 +149,76 @@ test('main: 设置窗口加载完成后主动推一次当前状态（面板后�
   assert.match(hook[0], /send\('update:state'/) 
 })
 
+test('阶段 3：形态守卫 / 重试安装 / 打开日志 / 复制诊断的接线', () => {
+  // 形态守卫在选包之前
+  assert.match(UPDATER, /_formGuard\(\)/)
+  assert.match(UPDATER, /PORTABLE_EXECUTABLE_FILE/)
+  assert.match(UPDATER, /PORTABLE_EXECUTABLE_DIR/)
+  assert.match(UPDATER, /app\.isPackaged === false/)
+  assert.match(UPDATER, /E\.UNSUPPORTED_PORTABLE/)
+  assert.match(UPDATER, /E\.UNSUPPORTED_DEV/)
+  // 中性码，不再拿开发模式当通用兜底
+  assert.match(UPDATER, /!target \? E\.UNSUPPORTED_INSTALL : E\.NO_ASSET/)
+  // 重试安装不依赖 pending：版本号从保留包文件名反解
+  assert.match(UPDATER, /versionFromPackageName\(path\.basename\(pkgPath\)\)/)
+  assert.match(UPDATER, /canRetryInstall\(\)/)
+  // 托盘：失败态多一个「重试安装」
+  assert.match(MAIN, /updateMenuItems\(\)/)
+  assert.match(MAIN, /重试安装/)
+  assert.match(MAIN, /updater\?\.canRetryInstall\?\.\(\)/)
+  // IPC 与 preload
+  assert.match(MAIN, /ipcMain\.handle\('update:retry-install'/)
+  assert.match(MAIN, /ipcMain\.handle\('update:open-log'/)
+  assert.match(MAIN, /ipcMain\.handle\('update:failure'/)
+  assert.match(PRELOAD, /retryInstall: \(\) => ipcRenderer\.invoke\('update:retry-install'\)/)
+  assert.match(PRELOAD, /openUpdateLog: \(\) => ipcRenderer\.invoke\('update:open-log'\)/)
+  assert.match(PRELOAD, /getUpdateFailure: \(\) => ipcRenderer\.invoke\('update:failure'\)/)
+  // 面板：三个按钮 + 复制诊断兜底
+  assert.match(PANEL, /btn-open-log/)
+  assert.match(PANEL, /btn-copy-diag/)
+  assert.match(PANEL, /btn-retry-install/)
+  assert.match(PANEL, /getUpdateFailure/)
+  assert.match(PANEL, /copyText\(/)
+})
+
+test('阶段 3：config:save 不得把忙碌期托盘项改回可点（托盘只由状态对象重建）', () => {
+  const save = /ipcMain\.handle\('config:save'[\s\S]*?\n  \}\)/.exec(MAIN)[0]
+  assert.match(save, /rebuildTrayMenu\(\)/)
+  assert.doesNotMatch(save, /progressText|label:/, '保存配置时不能自己拼托盘文案')
+  // rebuildTrayMenu 的更新项来自 updater.trayItem()（状态对象），且无参
+  assert.match(MAIN, /function rebuildTrayMenu\(\)/)
+  assert.match(MAIN, /updater\?\.trayItem\?\.\(\)/)
+})
+
+test('阶段 3：macOS 解压后删 zip（阶段 2 审查遗留）', () => {
+  const mac = methodBody(UPDATER, 'async _stageMac(')
+  assert.match(mac, /fs\.rmSync\(zipPath/)
+  // 删除发生在解压/校验之后、spawn 换包脚本之前
+  assert.ok(mac.indexOf('extractZip') < mac.indexOf('fs.rmSync(zipPath'))
+  assert.ok(mac.indexOf('fs.rmSync(zipPath') < mac.indexOf('_spawnHelper'))
+})
+
+test('阶段 3：README / DEVELOPMENT / 界面三处限制文案一致', () => {
+  const readme = read('README.md')
+  const dev = read('DEVELOPMENT.md')
+  // 取消边界
+  for (const text of [readme, dev]) {
+    assert.match(text, /取消只(覆盖|作用于)下载阶段|取消只覆盖下载阶段/)
+  }
+  // 就绪后不可取消：托盘 / 对话框 / README 都要说
+  assert.match(readme, /取消不了/)
+  assert.match(UPDATER, /此时无法取消/)
+  assert.match(read('src/renderer/ui/settings-panel.js'), /此阶段不能取消/)
+  // 装完一定回得来 + 降级路径例外
+  assert.match(readme, /装完一定回得来（降级路径除外）/)
+  assert.match(readme, /降级路径/)
+  // 日志路径与错误码表位置
+  assert.match(readme, /logs\\update\.log|logs\/update\.log/)
+  assert.match(readme, /update-errors\.js/)
+  assert.match(readme, /真机验证|尚未在真机上验证/)
+  assert.match(dev, /自我更新：实现与验证现状/)
+})
+
 test('preload: 暴露 onUpdateState 订阅且可解绑', () => {
   assert.match(PRELOAD, /onUpdateState: \(cb\) =>/)
   assert.match(PRELOAD, /ipcRenderer\.on\('update:state'/)

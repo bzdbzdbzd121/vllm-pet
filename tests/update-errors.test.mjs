@@ -21,6 +21,7 @@ test('错误码表：§3.4.2 的码都在表里，且每个码都有标题与建
     'E_NO_ASSET',
     'E_UNSUPPORTED_PORTABLE',
     'E_UNSUPPORTED_DEV',
+    'E_UNSUPPORTED_INSTALL',
     'E_NO_WRITE_PERM',
     'E_DISK_LOW',
     'E_DL_CONNECT_TIMEOUT',

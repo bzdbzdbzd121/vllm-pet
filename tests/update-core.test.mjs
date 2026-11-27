@@ -5,6 +5,9 @@ import {
   isNewerVersion,
   parseRelease,
   pickAsset,
+  isPortableAssetName,
+  isWindowsInstallerName,
+  versionFromPackageName,
   buildApplyScript,
   buildWindowsHelperScript,
   buildProbeScript,
@@ -77,6 +80,61 @@ test('pickAsset: Windows 选 NSIS 安装包，Linux 按架构选 AppImage', () =
   assert.equal(pickAsset(ASSETS, 'linux', 'arm64')?.name, 'vllm-pet-0.1.2-arm64.AppImage')
   assert.equal(pickAsset([], 'darwin', 'arm64'), null)
   assert.equal(pickAsset(null, 'darwin', 'arm64'), null)
+})
+
+test('pickAsset: 只有便携版/无匹配资产 → null（不得回退到任意 .exe）', () => {
+  const portableOnly = [
+    'vllm-pet-0.3.5.exe',
+    'vllm-pet.0.3.5.exe',
+    'vllm-pet-portable-0.3.5.exe',
+    'vllm-pet-0.3.5-arm64.exe'
+  ].map((name) => ({ name, browser_download_url: 'https://example.com/x', size: 1 }))
+  assert.equal(pickAsset(portableOnly, 'win32', 'x64'), null)
+  assert.equal(pickAsset([], 'win32', 'x64'), null)
+  assert.equal(pickAsset(null, 'win32', 'x64'), null)
+  // 只有 dmg/deb 之类也拿不到 Windows 包
+  assert.equal(
+    pickAsset([{ name: 'vllm-pet_0.3.5_amd64.deb' }, { name: 'vllm-pet-0.3.5.dmg' }], 'win32', 'x64'),
+    null
+  )
+})
+
+test('pickAsset: 通用安装器（无架构标记）x64/arm64 都能选', () => {
+  const assets = ['vllm-pet.Setup.0.3.5.exe', 'vllm-pet-0.3.5.exe'].map((name) => ({ name }))
+  assert.equal(pickAsset(assets, 'win32', 'x64')?.name, 'vllm-pet.Setup.0.3.5.exe')
+  assert.equal(pickAsset(assets, 'win32', 'arm64')?.name, 'vllm-pet.Setup.0.3.5.exe')
+})
+
+test('pickAsset: 资产带架构标记时按本机架构过滤（防御性，为拆架构预留）', () => {
+  const assets = [
+    'vllm-pet.Setup.0.3.5-arm64.exe',
+    'vllm-pet.Setup.0.3.5-x64.exe',
+    'vllm-pet-0.3.5-arm64.exe' // 便携版，永远不选
+  ].map((name) => ({ name }))
+  assert.equal(pickAsset(assets, 'win32', 'x64')?.name, 'vllm-pet.Setup.0.3.5-x64.exe')
+  assert.equal(pickAsset(assets, 'win32', 'arm64')?.name, 'vllm-pet.Setup.0.3.5-arm64.exe')
+  // 只有对侧架构的包 → null（宁可让用户去发布页，也不装错架构）
+  assert.equal(pickAsset([{ name: 'vllm-pet.Setup.0.3.5-arm64.exe' }], 'win32', 'x64'), null)
+})
+
+test('isPortableAssetName / isWindowsInstallerName: 命名判定', () => {
+  assert.equal(isPortableAssetName('vllm-pet-0.3.5.exe'), true)
+  assert.equal(isPortableAssetName('vllm-pet-0.3.5-arm64.exe'), true)
+  assert.equal(isPortableAssetName('vllm-pet-portable.exe'), true)
+  assert.equal(isPortableAssetName('vllm-pet.Setup.0.3.5.exe'), false)
+  assert.equal(isWindowsInstallerName('vllm-pet.Setup.0.3.5.exe'), true)
+  assert.equal(isWindowsInstallerName('vllm-pet-installer-0.3.5.exe'), true)
+  assert.equal(isWindowsInstallerName('vllm-pet-0.3.5.exe'), false, '便携版不是安装器')
+  assert.equal(isWindowsInstallerName('vllm-pet_0.3.5_amd64.deb'), false)
+})
+
+test('buildApplyScript: 回滚分支要删掉半残的新包', () => {
+  for (const relaunch of ['open', 'direct']) {
+    const sh = buildApplyScript({ relaunch })
+    assert.match(sh, /rm -f "\$NEW_APP"/, `${relaunch} 回滚后必须清掉 NEW_APP`)
+    // 顺序：先回滚备份，再删新包（不能反过来，否则回滚丢失现场）
+    assert.ok(sh.indexOf('mv "$BACKUP" "$BUNDLE"') < sh.indexOf('rm -f "$NEW_APP"'))
+  }
 })
 
 test('buildApplyScript: 守护脚本包含关键步骤', () => {
@@ -303,6 +361,16 @@ test('stagedPackageName: 形如 vllm-pet-<版本>.exe，且不得等于 vllm-pet
   assert.equal(stagedPackageName('v0.3.5', 'exe'), 'vllm-pet-0.3.5.exe')
   assert.notEqual(stagedPackageName('0.3.5', 'exe').toLowerCase(), 'vllm-pet.exe')
   assert.equal(stagedPackageName('0.3.5', 'zip'), 'vllm-pet-0.3.5.zip')
+})
+
+test('versionFromPackageName: 从暂存文件名反解版本（重试安装用）', () => {
+  assert.equal(versionFromPackageName('vllm-pet-0.3.5.exe'), '0.3.5')
+  assert.equal(versionFromPackageName('vllm-pet.0.3.5.exe'), '0.3.5')
+  assert.equal(versionFromPackageName('C:\\x\\vllm-pet-0.3.5.exe'), '0.3.5')
+  assert.equal(versionFromPackageName('vllm-pet-0.3.5.zip'), '0.3.5')
+  assert.equal(versionFromPackageName('weird-package.exe'), null)
+  assert.equal(versionFromPackageName('vllm-pet.exe'), null)
+  assert.equal(versionFromPackageName(null), null)
 })
 
 test('helperScriptName: 带进程号与时间戳，避免同名脚本被覆盖', () => {
