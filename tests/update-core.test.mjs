@@ -117,6 +117,14 @@ test('pickAsset: 资产带架构标记时按本机架构过滤（防御性，为
   assert.equal(pickAsset([{ name: 'vllm-pet.Setup.0.3.5-arm64.exe' }], 'win32', 'x64'), null)
 })
 
+test('pickAsset: 「版本在前 + Setup」命名不能被误判成便携版', () => {
+  for (const name of ['vllm-pet-0.3.5-setup.exe', 'vllm-pet.0.3.5-Setup.exe', 'vllm-pet-0.3.5-installer.exe']) {
+    assert.equal(isPortableAssetName(name), false, name)
+    assert.equal(isWindowsInstallerName(name), true, name)
+    assert.equal(pickAsset([{ name }], 'win32', 'x64')?.name, name, name)
+  }
+})
+
 test('isPortableAssetName / isWindowsInstallerName: 命名判定', () => {
   assert.equal(isPortableAssetName('vllm-pet-0.3.5.exe'), true)
   assert.equal(isPortableAssetName('vllm-pet-0.3.5-arm64.exe'), true)

@@ -27,6 +27,7 @@ import {
   releasesApiUrl,
   releasePageUrl,
   isNewerVersion,
+  parseVersion,
   parseRelease,
   pickAsset,
   buildApplyScript,
@@ -60,6 +61,15 @@ const HELPER_WAIT_MAX_SEC = 60
 const HELPER_INSTALL_MAX_SEC = 600
 /** 自动重试安装的总次数上限（含首次）：超过就不再在退出时提交，保证用户能退出应用 */
 const MAX_INSTALL_ATTEMPTS = 3
+/** 忙碌阶段：这些阶段不允许「重试安装」（它会立即退出应用） */
+const BUSY_PHASES = Object.freeze([
+  PHASE.CHECKING,
+  PHASE.PROMPTING,
+  PHASE.DOWNLOADING,
+  PHASE.VERIFYING,
+  PHASE.STAGING,
+  PHASE.COMMITTING
+])
 /** 进度推送节流：≥250 ms 或 ≥1% 变化才推一次（否则托盘与面板会每块数据闪一下） */
 const PROGRESS_MIN_INTERVAL_MS = 250
 const PROGRESS_MIN_STEP_PCT = 1
@@ -177,6 +187,8 @@ export class UpdateService {
 
     if (decision.outcome === 'ok') {
       this._cleanupStaged(pending)
+      // 安装已成功：版本 ≤ 当前版本的保留包留着没意义
+      this._pruneKept(actualVersion)
       // 用重启后的版本核验成功，记一行就好，不打扰用户
       this.log.append('recover', '上次更新已生效', { fields: `version=${actualVersion}` })
       return decision
@@ -258,9 +270,48 @@ export class UpdateService {
     return this._lastFailure
   }
 
-  /** 是否有可复用的保留安装包（托盘/面板「重试安装」入口用） */
+  /**
+   * 是否有可复用的保留安装包（托盘/面板「重试安装」入口用）。
+   * 门禁：仅失败态 + 没有已就绪的更新 + 包还在。
+   * 下载中/检查中绝不出现——点它会立刻 app.quit()，会把正在进行的下载丢掉。
+   */
   canRetryInstall() {
-    return !this._staged && !!this._keptPackage()
+    if (this._staged) return false
+    if (this.state.phase !== PHASE.FAILED) return false
+    return !!this._keptPackage()
+  }
+
+  /**
+   * 修剪 kept.json（T8）：剔除文件已不存在的条目，以及**版本 ≤ baseline** 的条目
+   * ——那种包装了也不会升级，留着只会让「重试安装」做无用功。
+   * @param {string} [againstVersion] 比较基准，默认当前运行版本
+   * @returns {string[]} 修剪后剩下的路径
+   */
+  _pruneKept(againstVersion = this.getVersion()) {
+    const entries = this.log.readKept()
+    const baseline = parseVersion(againstVersion) ? againstVersion : null
+    const kept = []
+    let changed = false
+    for (const pkg of entries) {
+      let exists = false
+      try {
+        exists = fs.existsSync(pkg)
+      } catch {
+        exists = false
+      }
+      if (!exists) {
+        changed = true
+        continue
+      }
+      const version = versionFromPackageName(path.basename(pkg))
+      if (baseline && version && !isNewerVersion(version, baseline)) {
+        changed = true
+        continue
+      }
+      kept.push(pkg)
+    }
+    if (changed) this.log.writeKept(kept)
+    return kept
   }
 
   /** 取一个真实存在的保留安装包路径（kept.json 优先，其次本次会话的失败记录） */
@@ -282,7 +333,11 @@ export class UpdateService {
    * @returns {Promise<{ ok: boolean, reason?: string, phase?: string, version?: string }>}
    */
   async retryInstall() {
-    if (this._staged) return { ok: true, reason: 'already-staged', phase: this.state.phase }
+    if (this._staged) return { ok: false, reason: 'already-staged', phase: this.state.phase }
+    if (BUSY_PHASES.includes(this.state.phase)) {
+      // 忙碌期不允许第二条安装路径：retryInstall 会 app.quit()，会中断下载/检查
+      return { ok: false, reason: 'busy', phase: this.state.phase }
+    }
     const pkgPath = this._keptPackage()
     if (!pkgPath) return { ok: false, reason: 'pkg-missing' }
     if (process.platform !== 'win32') return { ok: false, reason: 'unsupported-platform' }
@@ -292,6 +347,11 @@ export class UpdateService {
     if (!target || target.kind !== 'win-nsis') return { ok: false, reason: 'no-target' }
     const version = versionFromPackageName(path.basename(pkgPath))
     if (!version) return { ok: false, reason: 'bad-name', pkgPath }
+    // 装了也不会升级（版本 ≤ 当前版本）→ 视为无效保留包，顺手修剪 kept.json
+    if (!isNewerVersion(version, this.getVersion())) {
+      this._pruneKept(this.getVersion())
+      return { ok: false, reason: 'not-newer', version, current: this.getVersion() }
+    }
     try {
       this._assertExecutable(pkgPath)
     } catch (err) {
@@ -683,7 +743,8 @@ export class UpdateService {
   _cleanupStaleUpdateFiles() {
     const dir = this.log.updateDir
     const pending = this.log.readPending()
-    const keptPaths = this.log.readKept().map((p) => path.resolve(p))
+    // T8：先修剪（文件不存在 / 版本 ≤ 当前版本 的条目剔除），剩下的才纳入 keep 集合
+    const keptPaths = this._pruneKept().map((p) => path.resolve(p))
     const keep = new Set(
       [
         this.log.pendingPath,
@@ -724,15 +785,6 @@ export class UpdateService {
     } catch {
       /* 目录不存在/不可读：没有可清理的 */
     }
-    // 保留列表里已经不存在的条目顺手剪掉，避免 kept.json 越积越脏
-    const survivingKept = keptPaths.filter((p) => {
-      try {
-        return fs.existsSync(p)
-      } catch {
-        return false
-      }
-    })
-    if (survivingKept.length !== keptPaths.length) this.log.writeKept(survivingKept)
     if (removed.length > 0) {
       this.log.append('recover', '已清理过期的更新残留文件', { fields: `files=${removed.join(',')}` })
     }
@@ -932,6 +984,8 @@ export class UpdateService {
 
     this._staged = { ...pending, kind: 'win-nsis' }
     this._commitStarted = false
+    // 新一次暂存后，版本 ≤ 新版本的保留包全部作废
+    this._pruneKept(release.version)
     this.log.append('stage', '更新已就绪，等退出时启动助手', {
       fields: `host=${host} degraded=${degraded} script=${path.basename(scriptPath)} pkg=${path.basename(
         setupPath

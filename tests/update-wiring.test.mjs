@@ -198,6 +198,22 @@ test('阶段 3：macOS 解压后删 zip（阶段 2 审查遗留）', () => {
   assert.ok(mac.indexOf('fs.rmSync(zipPath') < mac.indexOf('_spawnHelper'))
 })
 
+test('阶段 3 返工：T7 与「重试安装」门禁要写进文档', () => {
+  const readme = read('README.md')
+  const dev = read('DEVELOPMENT.md')
+  // T7：取消不弹对话框的结论已落文档
+  assert.match(readme, /取消\*\*不弹对话框\*\*/)
+  assert.match(dev, /取消\*\*不弹对话框\*\*/)
+  // 门禁：仅失败态 + 有保留包；忙碌期不得出现
+  assert.match(readme, /失败态下\*\*托盘会出现/)
+  assert.match(dev, /只在\*\*失败态且存在保留的安装包\*\*时出现/)
+  // 代码里的门禁与文档一致
+  const gate = /canRetryInstall\(\) \{[\s\S]{0,220}?\n  \}/.exec(UPDATER)[0]
+  assert.match(gate, /this\.state\.phase !== PHASE\.FAILED/)
+  assert.match(UPDATER, /BUSY_PHASES\.includes\(this\.state\.phase\)/)
+  assert.match(UPDATER, /isNewerVersion\(version, this\.getVersion\(\)\)/)
+})
+
 test('阶段 3：README / DEVELOPMENT / 界面三处限制文案一致', () => {
   const readme = read('README.md')
   const dev = read('DEVELOPMENT.md')
@@ -261,7 +277,8 @@ test('updater: 启动清理规则覆盖旧包/旧 cmd/过期脚本，且跳过 p
   assert.match(cleanup, /pending\?\.scriptPath/)
   assert.match(cleanup, /pendingPath/) // 协议文件本身也不在清理范围
   // 停止自动安装后保留的安装包：kept.json 纳入 keep 集合，否则下次启动就被当无引用旧包删掉
-  assert.match(cleanup, /this\.log\.readKept\(\)/)
+  // （T8 起改为先经 _pruneKept 修剪「版本 ≤ 当前版本」的条目，再纳入 keep 集合）
+  assert.match(cleanup, /this\._pruneKept\(\)/)
   assert.match(cleanup, /this\.log\.keptPath/)
   // 安装包清理只在 Windows 生效：POSIX 没有 pending 协议保护“已下载等脚本搬运”的包
   assert.match(cleanup, /cleanupPackages = process\.platform === 'win32'/)

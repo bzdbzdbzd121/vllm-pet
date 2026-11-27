@@ -838,8 +838,9 @@ test('阶段 3：重试安装——用保留的包重新暂存并请求退出（
     exe: path.join(dir, 'app', 'vllm-pet.exe'),
     probeHost: async () => true
   })
-  // pending 已清（停止自动安装后的状态），只有 kept.json 里记着包
+  // pending 已清（停止自动安装后的状态），只有 kept.json 里记着包；状态是 failed
   svc.log.writeKept([pkg])
+  svc._transition('FAIL', { errorCode: 'E_INSTALL_NOT_APPLIED' })
   assert.equal(svc.canRetryInstall(), true)
 
   const result = await withPlatformAsync('win32', () => svc.retryInstall())
@@ -897,4 +898,108 @@ test('阶段 3：忙碌期托盘项永远不会变回可点的「检查更新」
     const item = svc.trayItem()
     assert.notEqual(item.action, 'check', `phase=${svc.getState().phase} 不该出现可点的检查更新`)
   }
+})
+
+/* ------------------------------------------------------------------ *
+ * 阶段 3 返工：T8（保留包版本修剪）+ 重试安装门禁
+ * ------------------------------------------------------------------ */
+
+/** 造一个保留包文件（文件名带版本）+ 写 kept.json */
+function seedKept(dir, versions) {
+  const updateDir = path.join(dir, 'update')
+  fs.mkdirSync(updateDir, { recursive: true })
+  return versions.map((v) => {
+    const p = path.join(updateDir, `vllm-pet-${v}.exe`)
+    fs.writeFileSync(p, 'MZ' + 'k'.repeat(16))
+    return p
+  })
+}
+
+test('T8：启动修剪——版本 ≤ 当前版本的保留包条目被剔除，更高的保留', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const [older, same, newer] = seedKept(dir, ['9.9.8', '9.9.9', '9.9.10'])
+  const { svc } = makeService({ userDataDir: dir, version: '9.9.9' })
+  svc.log.writeKept([older, same, newer])
+
+  withPlatform('win32', () => svc.recover())
+
+  assert.deepEqual(svc.log.readKept(), [newer], '只保留版本更高的包')
+  // win32：作废的包在同一次启动就被清理掉
+  assert.equal(fs.existsSync(older), false)
+  assert.equal(fs.existsSync(same), false)
+  assert.ok(fs.existsSync(newer))
+})
+
+test('T8：安装成功后修剪——刚好装上的那个版本不再算「可重试」', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const [pkg] = seedKept(dir, ['9.9.9'])
+  writeJson(dir, 'pending.json', {
+    version: '9.9.9',
+    pkgPath: pkg,
+    host: 'direct',
+    committedAt: '2026-11-26T08:00:00Z',
+    attempts: 1
+  })
+  writeJson(dir, 'result.json', { helper: 'ok', installerExit: 0, relaunch: 'ok' })
+  const { svc } = makeService({ userDataDir: dir, version: '9.9.9' })
+  svc.log.writeKept([pkg])
+
+  const decision = svc.recover()
+  assert.equal(decision.outcome, 'ok')
+  assert.deepEqual(svc.log.readKept(), [], '安装成功的版本不能留在保留列表里')
+})
+
+test('T8：新一次暂存时修剪——低于新版本的保留包作废，更高的保留', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const [oldLow, high] = seedKept(dir, ['9.9.8', '9.9.10'])
+  const { svc } = makeService({ userDataDir: dir, version: '9.9.8', probeHost: async () => true })
+  svc.log.writeKept([oldLow, high])
+  const setup = path.join(dir, 'download', 'vllm-pet-9.9.9.exe')
+  fs.mkdirSync(path.dirname(setup), { recursive: true })
+  fs.writeFileSync(setup, 'MZ' + 'x'.repeat(16))
+
+  await withPlatformAsync('win32', () =>
+    svc._stageWindows({ version: '9.9.9' }, setup, path.join(dir, 'app', 'vllm-pet.exe'), {
+      name: 'vllm-pet.Setup.9.9.9.exe',
+      size: 18
+    })
+  )
+
+  assert.deepEqual(svc.log.readKept(), [high], '只留版本高于新暂存版本的包')
+})
+
+test('返工：重试安装的三道门禁——忙碌期不出现、不退出；版本不高于当前版本则拒绝', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const [kept] = seedKept(dir, ['9.9.9'])
+  const { svc } = makeService({
+    userDataDir: dir,
+    version: '9.9.8',
+    exe: path.join(dir, 'app', 'vllm-pet.exe'),
+    probeHost: async () => true
+  })
+  svc.log.writeKept([kept])
+
+  // 1) 下载中：即便有保留包，也不提供重试入口（点它会 app.quit() 丢掉下载）
+  svc._transition('CHECK_START')
+  svc._transition('CHECK_FOUND', { version: '9.9.9' })
+  svc._transition('DOWNLOAD_START', { version: '9.9.9' })
+  assert.equal(svc.canRetryInstall(), false, '下载中不得出现重试安装')
+  assert.equal((await svc.retryInstall()).reason, 'busy')
+  assert.equal(stubCalls.quit, 0, '忙碌期绝不能退出应用')
+
+  // 2) 失败态：允许
+  svc._transition('FAIL', { errorCode: 'E_INSTALL_NOT_APPLIED' })
+  assert.equal(svc.canRetryInstall(), true)
+
+  // 3) 保留包版本 ≤ 当前版本 → 拒绝并修剪
+  svc._transition('RESET')
+  svc._setState({ ...svc.getState(), phase: 'failed' })
+  const lower = path.join(dir, 'update', 'vllm-pet-9.9.7.exe')
+  fs.writeFileSync(lower, 'MZ')
+  svc.log.writeKept([lower])
+  const res = await withPlatformAsync('win32', () => svc.retryInstall())
+  assert.equal(res.ok, false)
+  assert.equal(res.reason, 'not-newer')
+  assert.equal(stubCalls.quit, 0)
+  assert.deepEqual(svc.log.readKept(), [], '作废条目被修剪')
 })

@@ -95,9 +95,13 @@ export function pickAsset(assets, platform, arch) {
   return null
 }
 
-/** 便携版文件名：`vllm-pet-0.3.5.exe` / `vllm-pet.0.3.5.exe`（无 Setup 字样）与含 portable 的名字 */
+/**
+ * 便携版文件名：`vllm-pet-0.3.5.exe` / `vllm-pet.0.3.5.exe`（无 Setup 字样）与含 portable 的名字。
+ * 带 setup/install 字样的一律先当安装器（否则 `vllm-pet-0.3.5-setup.exe` 会被误判成便携版）。
+ */
 export function isPortableAssetName(name) {
   const n = String(name || '')
+  if (/setup|install/i.test(n)) return false
   return /portable/i.test(n) || /^vllm-pet[-.]\d+\.\d+\.\d+.*\.exe$/i.test(n)
 }
 
