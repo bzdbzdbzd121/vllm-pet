@@ -12,6 +12,9 @@ import {
   resolveHelperHost,
   stagedPackageName,
   helperScriptName,
+  diskRequiredBytes,
+  hasEnoughDiskSpace,
+  DISK_HEADROOM_BYTES,
   releasesApiUrl,
   releasePageUrl
 } from '../src/shared/update-core.js'
@@ -311,4 +314,19 @@ test('helperScriptName: 带进程号与时间戳，避免同名脚本被覆盖',
 test('URL 常量', () => {
   assert.match(releasesApiUrl(), /^https:\/\/api\.github\.com\/repos\/.+\/releases\/latest$/)
   assert.match(releasePageUrl(), /^https:\/\/github\.com\/.+\/releases\/latest$/)
+})
+
+test('磁盘预检：需要的余量 = 体积 ×2 + 200 MiB，未知用量不拦', () => {
+  assert.equal(DISK_HEADROOM_BYTES, 200 * 1024 * 1024)
+  const size = 191_447_026 // 线上 v0.3.4 Windows 安装包体积
+  assert.equal(diskRequiredBytes(size), size * 2 + DISK_HEADROOM_BYTES)
+  assert.equal(diskRequiredBytes(0), DISK_HEADROOM_BYTES)
+  assert.equal(diskRequiredBytes(-1), DISK_HEADROOM_BYTES)
+
+  assert.equal(hasEnoughDiskSpace(diskRequiredBytes(size), size), true)
+  assert.equal(hasEnoughDiskSpace(diskRequiredBytes(size) - 1, size), false)
+  assert.equal(hasEnoughDiskSpace(0, size), false)
+  // 读不到磁盘信息（NaN/负数）时不能误拦
+  assert.equal(hasEnoughDiskSpace(NaN, size), true)
+  assert.equal(hasEnoughDiskSpace(-1, size), true)
 })

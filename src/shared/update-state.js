@@ -52,8 +52,11 @@ export function createUpdateState(patch = {}) {
     version: null,
     received: 0,
     total: 0,
+    bps: 0,
     errorCode: null,
     canCancel: false,
+    /** 已点「取消」但请求尚未真正停下来（界面显示「正在取消…」） */
+    cancelling: false,
     logPath: null,
     ...patch
   }
@@ -71,8 +74,8 @@ export function canCancel(state) {
 export function statusAfter(state, event, payload = {}) {
   const cur = state || createUpdateState()
   const next = apply(cur, event, payload || {})
-  // canCancel 是派生字段，每次迁移后重算，避免调用方漏设
-  return { ...next, canCancel: canCancel(next) }
+  // canCancel 是派生字段：每次迁移后重算；已点取消（cancelling）时不能再点第二次
+  return { ...next, canCancel: canCancel(next) && !next.cancelling }
 }
 
 function apply(cur, event, p) {
@@ -92,6 +95,8 @@ function apply(cur, event, p) {
         version: p.version ?? cur.version,
         received: 0,
         total: 0,
+        bps: 0,
+        cancelling: false,
         errorCode: null
       }
     case 'DOWNLOAD_PROGRESS':
@@ -99,11 +104,15 @@ function apply(cur, event, p) {
         ? {
             ...cur,
             received: Math.max(0, toNumber(p.received)),
-            total: Math.max(0, toNumber(p.total))
+            total: Math.max(0, toNumber(p.total)),
+            bps: Math.max(0, toNumber(p.bps))
           }
         : cur
+    case 'CANCEL_REQUESTED':
+      // 只登记「正在取消」，真正的复位在请求被中止后（CANCEL）
+      return canCancel(cur) ? { ...cur, cancelling: true, canCancel: false } : cur
     case 'DOWNLOAD_DONE':
-      return cur.phase === PHASE.DOWNLOADING ? { ...cur, phase: PHASE.VERIFYING } : cur
+      return cur.phase === PHASE.DOWNLOADING ? { ...cur, phase: PHASE.VERIFYING, cancelling: false } : cur
     case 'STAGE_START':
       return { ...cur, phase: PHASE.STAGING }
     case 'STAGE_DONE':
@@ -127,13 +136,26 @@ function apply(cur, event, p) {
         errorCode: p.errorCode ?? null,
         version: p.version ?? cur.version,
         received: 0,
-        total: 0
+        total: 0,
+        bps: 0,
+        cancelling: false
       }
     case 'CANCEL':
       // 只有下载阶段能取消；就绪/安装阶段的取消请求必须被忽略（§1.4 边界）
-      return canCancel(cur) ? { ...cur, phase: PHASE.CANCELLED, received: 0, total: 0 } : cur
+      return canCancel(cur) || cur.cancelling
+        ? { ...cur, phase: PHASE.CANCELLED, received: 0, total: 0, bps: 0, cancelling: false }
+        : cur
     case 'RESET':
-      return { ...cur, phase: PHASE.IDLE, version: null, errorCode: null, received: 0, total: 0 }
+      return {
+        ...cur,
+        phase: PHASE.IDLE,
+        version: null,
+        errorCode: null,
+        received: 0,
+        total: 0,
+        bps: 0,
+        cancelling: false
+      }
     default:
       return cur
   }
@@ -148,7 +170,7 @@ function toNumber(v) {
  * 托盘菜单项（状态驱动，取代旧的 progressText 旁路）。
  * @param {object} state
  * @param {(code: string) => { title?: string }|null} [describeError] 错误码 → 文案（避免本模块依赖错误表）
- * @returns {{ label: string, enabled: boolean, action: 'check'|'details'|'none' }}
+ * @returns {{ label: string, enabled: boolean, action: 'check'|'cancel'|'details'|'none' }}
  */
 export function trayItemFor(state, describeError) {
   const st = state || createUpdateState()
@@ -161,8 +183,9 @@ export function trayItemFor(state, describeError) {
     case PHASE.DOWNLOADING: {
       const pct =
         st.total > 0 ? `（${Math.min(99, Math.round((st.received / st.total) * 100))}%）` : ''
-      // 阶段 2 起这里变成可点的「✖ 取消更新」；本阶段只显示进度
-      return { label: `⏳ 正在下载 ${v}${pct}`, enabled: false, action: 'none' }
+      if (st.cancelling) return { label: '正在取消…', enabled: false, action: 'none' }
+      // 阶段 2：下载期可点，点了就中止请求并清理临时文件
+      return { label: `✖ 取消更新${pct}`, enabled: true, action: 'cancel' }
     }
     case PHASE.VERIFYING:
       return { label: '正在校验安装包…', enabled: false, action: 'none' }

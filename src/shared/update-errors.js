@@ -76,7 +76,19 @@ export const ERROR_CODES = Object.freeze(Object.keys(TABLE))
 const HTTP_CODE_RE = /^E_(CHECK|DL)_HTTP_(\d{3})$/
 
 /** 系统 errno → 码（按阶段区分，因为同一个 ENOSPC 在不同阶段含义不同） */
-const WRITE_ERRNOS = ['ENOSPC', 'EACCES', 'EPERM', 'EBUSY', 'EROFS', 'EMFILE', 'ENFILE']
+export const WRITE_ERROR_CODES = Object.freeze([
+  'ENOSPC',
+  'EACCES',
+  'EPERM',
+  'EBUSY',
+  'EROFS',
+  'EMFILE',
+  'ENFILE',
+  'EEXIST',
+  'ENOTDIR',
+  'EISDIR'
+])
+const WRITE_ERRNOS = WRITE_ERROR_CODES
 const NET_ERRNOS = [
   'ENOTFOUND',
   'EAI_AGAIN',

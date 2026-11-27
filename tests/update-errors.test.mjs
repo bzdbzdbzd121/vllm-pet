@@ -156,6 +156,10 @@ test('classifyError: 404 → E_CHECK_HTTP_404 不可重试；503 → E_CHECK_HTT
 test('classifyError: 落盘 ENOSPC → E_DL_WRITE（下载阶段）/ E_STAGE_FAIL（暂存阶段）', () => {
   assert.equal(classifyError('download', sysError('ENOSPC')).code, 'E_DL_WRITE')
   assert.equal(classifyError('download', sysError('EACCES')).code, 'E_DL_WRITE')
+  // 阶段 2 补充：路径类错误（父路径是文件、目标不是目录）也算落盘失败，不应归为网络
+  for (const code of ['EEXIST', 'ENOTDIR', 'EISDIR', 'EROFS']) {
+    assert.equal(classifyError('download', sysError(code)).code, 'E_DL_WRITE', code)
+  }
   assert.equal(classifyError('stage', sysError('EACCES')).code, 'E_STAGE_FAIL')
 })
 

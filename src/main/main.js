@@ -278,6 +278,10 @@ function updateMenuItem() {
   if (item.action === 'details') {
     return { label: item.label, enabled: true, click: () => showUpdateFailure() }
   }
+  if (item.action === 'cancel') {
+    // 下载期可点：中止请求 → 下载层清 .part → 状态复位（就绪之后不提供取消）
+    return { label: item.label, enabled: true, click: () => updater.cancel() }
+  }
   if (item.action === 'check') {
     return { label: item.label, enabled: true, click: () => updater.check({ manual: true }).catch(() => {}) }
   }
@@ -480,6 +484,8 @@ function registerIpc() {
   ipcMain.handle('skins:list', () => listSkins())
   ipcMain.handle('skins:load', (_e, name) => loadSkin(name))
   ipcMain.handle('update:check', () => updater?.check({ manual: true }))
+  // 取消只作用于下载阶段；其它阶段返回 { ok: false, reason }（界面据此不提供取消）
+  ipcMain.handle('update:cancel', () => updater?.cancel() || { ok: false, reason: 'no-updater' })
   ipcMain.on('settings:open', () => openSettingsWindow())
   ipcMain.on('window:click-through', (_e, v) => {
     store.save({ window: { clickThrough: !!v } })

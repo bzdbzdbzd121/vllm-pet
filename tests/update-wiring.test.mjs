@@ -154,6 +154,31 @@ test('preload: 暴露 onUpdateState 订阅且可解绑', () => {
   assert.match(PRELOAD, /removeListener\('update:state'/)
 })
 
+test('preload + main: 取消下载的 IPC 链路接通', () => {
+  assert.match(PRELOAD, /cancelUpdate: \(\) => ipcRenderer\.invoke\('update:cancel'\)/)
+  assert.match(MAIN, /ipcMain\.handle\('update:cancel'/)
+  // 托盘在 downloading 期要能点：action=cancel → updater.cancel()
+  assert.match(MAIN, /item\.action === 'cancel'[\s\S]{0,120}updater\.cancel\(\)/)
+})
+
+test('settings-panel: 下载期按钮变「取消更新」，并显示进度/速率', () => {
+  assert.match(PANEL, /dataset\.mode = downloading \? 'cancel' : 'check'/)
+  assert.match(PANEL, /cancelUpdate/)
+  assert.match(PANEL, /formatBps/)
+  assert.match(PANEL, /此阶段不能取消/) // 就绪后的文案不得暗示可撤销
+})
+
+test('updater: 下载层接线（signal / expectedBytes / 分层超时不再用单一 120s）', () => {
+  assert.match(UPDATER, /downloadFile\(asset\.url, pkgPath, \{/)
+  const body = methodBody(UPDATER, 'async _downloadAndStage(')
+  assert.match(body, /signal: ctrl\.signal/) // 取消要用外部 signal
+  assert.match(body, /expectedBytes/) // 体积校验与总上限估算
+  assert.match(body, /httpStatus/) // E_DL_HTTP_* 可定性
+  assert.match(body, /E\.CANCELLED/) // 取消不是失败
+  assert.match(body, /_cleanupLeftoverParts|_checkDiskSpace/) // 预检与清理真正接到流程里
+  assert.doesNotMatch(UPDATER, /120_000/, '旧的单一 120s 总超时应已删除')
+})
+
 test('settings-panel: 更新区显示阶段与错误码，并在关闭时解订阅', () => {
   assert.match(PANEL, /data-update-status/)
   assert.match(PANEL, /onUpdateState/)

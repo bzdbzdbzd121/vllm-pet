@@ -149,6 +149,21 @@ export function wscriptPath(systemRoot = 'C:\\Windows') {
   return `${String(systemRoot).replace(/[\\/]+$/, '')}\\System32\\wscript.exe`
 }
 
+/** 安装包所需磁盘余量：下载体积 ×2 + 200 MiB（下载期与安装期并存） */
+export const DISK_HEADROOM_BYTES = 200 * 1024 * 1024
+
+export function diskRequiredBytes(expectedBytes) {
+  const size = Math.max(0, Number(expectedBytes) || 0)
+  return Math.ceil(size * 2 + DISK_HEADROOM_BYTES)
+}
+
+/** 可用空间是否够装下这次更新（纯函数，便于单测） */
+export function hasEnoughDiskSpace(availableBytes, expectedBytes) {
+  const available = Number(availableBytes)
+  if (!Number.isFinite(available) || available < 0) return true // 读不到就当够，不误拦
+  return available >= diskRequiredBytes(expectedBytes)
+}
+
 /** WMI 拼委字串（用 String.raw，避免反斜杠被当成转义符） */
 const WMI_MONIKER = String.raw`winmgmts:\\.\root\cimv2`
 

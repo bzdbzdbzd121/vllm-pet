@@ -163,6 +163,15 @@ export class SettingsPanel {
 
     el.querySelector('.btn-update')?.addEventListener('click', () => {
       const btn = el.querySelector('.btn-update')
+      // 下载期这个按钮变成「取消更新」（唯一可取消的阶段）
+      if (btn.dataset.mode === 'cancel') {
+        btn.textContent = '正在取消…'
+        btn.disabled = true
+        Promise.resolve(this.bridge?.cancelUpdate?.()).finally(() => {
+          btn.disabled = false
+        })
+        return
+      }
       btn.textContent = '检查中…'
       btn.disabled = true
       Promise.resolve(this.bridge?.checkUpdate?.())
@@ -231,17 +240,30 @@ export class SettingsPanel {
   }
 
   /**
-   * 更新区状态行：阶段 + （失败时）错误码与日志路径。
+   * 更新区：状态行（阶段/进度/错误码/日志）+ 按钮形态（检查 ↔ 取消）。
    * 数据只来自主进程的状态对象，面板自己不猜当前在干什么。
    */
   renderUpdateState(state) {
+    if (!state || !state.phase) return
     const el = this.el?.querySelector('[data-update-status]')
-    if (!el || !state || !state.phase) return
+    const btn = this.el?.querySelector('.btn-update')
+    const downloading = state.phase === PHASE.DOWNLOADING
+    if (btn) {
+      const pct =
+        state.total > 0 ? `（${Math.min(99, Math.round((state.received / state.total) * 100))}%）` : ''
+      btn.dataset.mode = downloading ? 'cancel' : 'check'
+      btn.textContent = downloading ? '取消更新' + pct : '检查更新'
+      btn.disabled = downloading && !!state.cancelling
+    }
+    if (!el) return
     const parts = [`阶段：${phaseText(state.phase)}`]
     if (state.version) parts.push(`版本：v${state.version}`)
-    if (state.phase === PHASE.DOWNLOADING && state.total > 0) {
-      parts.push(`${Math.min(99, Math.round((state.received / state.total) * 100))}%`)
+    if (downloading && state.total > 0) {
+      const pct = Math.min(99, Math.round((state.received / state.total) * 100))
+      parts.push(`进度：${pct}%${state.bps > 0 ? ` · ${formatBps(state.bps)}` : ''}`)
     }
+    if (state.phase === PHASE.CANCELLED) parts.push('已清理下载的临时文件，当前版本不变')
+    if (state.phase === PHASE.STAGED) parts.push('更新已就绪：退出小V 时会安装，此阶段不能取消')
     if (state.phase === PHASE.FAILED) {
       if (state.errorCode) parts.push(`错误码：${state.errorCode}`)
     }
@@ -269,4 +291,12 @@ function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
   }[c]))
+}
+
+/** 速率显示：1.2 MB/s / 340 KB/s */
+function formatBps(bps) {
+  const n = Number(bps)
+  if (!Number.isFinite(n) || n <= 0) return ''
+  if (n >= 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB/s`
+  return `${Math.max(1, Math.round(n / 1024))} KB/s`
 }

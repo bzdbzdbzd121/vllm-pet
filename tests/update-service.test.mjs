@@ -41,19 +41,24 @@ stub.dialog.showMessageBox = async (_win, opts) => {
 }
 
 /** 造一个真实 UpdateService（userDataDir 隔离到临时目录） */
-function makeService({ userDataDir = tmpDir(), version = '0.3.4' } = {}) {
+function makeService({ userDataDir = tmpDir(), version = '0.3.4', downloadPolicy = null, onState = null } = {}) {
   dialogs = []
   dialogResponses = []
   const checked = []
+  const states = []
   const svc = new UpdateService({
     userDataDir,
+    downloadPolicy,
     getVersion: () => version,
     getUpdateConfig: () => ({ autoCheck: true, lastCheckAt: 0 }),
     markCheckedAt: (ts) => checked.push(ts),
-    onState: () => {},
+    onState: (state) => {
+      states.push(state)
+      onState?.(state)
+    },
     parentWindow: () => null
   })
-  return { svc, dir: userDataDir, checked }
+  return { svc, dir: userDataDir, checked, states }
 }
 
 function writeJson(dir, name, value) {
@@ -90,7 +95,7 @@ function jsonResponse({ version = '0.3.4', assets = [], body = '', htmlUrl = 'ht
  * 阻塞 1：失败对话框期间守卫必须先释放，点「重试」要真的再检查一次
  * ------------------------------------------------------------------ */
 
-test('失败后点「重试」会真的再发一次检查请求（不是空操作）', async () => {
+test('失败后点「重试」会真的再发一次检查请求（不是空操作）', { timeout: 5000 }, async () => {
   const { svc } = makeService()
   let fetchCalls = 0
   stub.net.fetch = async () => {
@@ -109,7 +114,7 @@ test('失败后点「重试」会真的再发一次检查请求（不是空操�
   assert.equal(svc.getState().errorCode, 'E_NET_OFFLINE')
 })
 
-test('失败对话框点「关闭」不再重试（只发一次请求）', async () => {
+test('失败对话框点「关闭」不再重试（只发一次请求）', { timeout: 5000 }, async () => {
   const { svc } = makeService()
   let fetchCalls = 0
   stub.net.fetch = async () => {
@@ -121,7 +126,7 @@ test('失败对话框点「关闭」不再重试（只发一次请求）', async
   assert.equal(fetchCalls, 1)
 })
 
-test('D：对话框期间有并发检查时，「重试」也不会被顶掉（串行队列跑满 3 次）', async () => {
+test('D：对话框期间有并发检查时，「重试」也不会被顶掉（串行队列跑满 3 次）', { timeout: 5000 }, async () => {
   const { svc } = makeService()
   let fetchCalls = 0
   stub.net.fetch = async () => {
@@ -157,7 +162,7 @@ test('D：对话框期间有并发检查时，「重试」也不会被顶掉（�
  * 建议 8（假绿）：自动检查失败的行为断言
  * ------------------------------------------------------------------ */
 
-test('自动检查失败：不弹窗、不进入失败态、仍记录检查时间，只写日志', async () => {
+test('自动检查失败：不弹窗、不进入失败态、仍记录检查时间，只写日志', { timeout: 5000 }, async () => {
   const { svc, checked } = makeService()
   stub.net.fetch = failWith('boom', 'ENOTFOUND')
 
@@ -176,7 +181,7 @@ test('自动检查失败：不弹窗、不进入失败态、仍记录检查时�
  * 建议 4：路径必须统一走注入的 UpdateLog（自定义 userDataDir 也要一致）
  * ------------------------------------------------------------------ */
 
-test('Windows 暂存：脚本与凭据落在注入的 userDataDir，且不写 committedAt（未提交）', async () => {
+test('Windows 暂存：脚本与凭据落在注入的 userDataDir，且不写 committedAt（未提交）', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   const { svc } = makeService({ userDataDir: dir })
   const setup = path.join(dir, 'download', 'vllm-pet-9.9.9.exe')
@@ -203,7 +208,7 @@ test('Windows 暂存：脚本与凭据落在注入的 userDataDir，且不写 co
   assert.match(fs.readFileSync(pending.scriptPath, 'utf8'), /relaunch ok/)
 })
 
-test('合并助手日志读的是同一个目录（暂存路径与合并路径一致）', async () => {
+test('合并助手日志读的是同一个目录（暂存路径与合并路径一致）', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   const { svc } = makeService({ userDataDir: dir })
   fs.mkdirSync(path.join(dir, 'update'), { recursive: true })
@@ -217,10 +222,14 @@ test('合并助手日志读的是同一个目录（暂存路径与合并路径�
  * 建议 7：下载阶段的 HTTP 状态要能定性（E_DL_HTTP_*）+ 重试请求被登记
  * ------------------------------------------------------------------ */
 
-test('下载失败 503 → E_DL_HTTP_503，且点「重试」会登记重试请求（推迟到守卫释放后执行）', async () => {
+test('下载失败 503 → E_DL_HTTP_503，且点「重试」会登记重试请求（推迟到守卫释放后执行）', { timeout: 5000 }, async () => {
   const dir = tmpDir()
-  const { svc } = makeService({ userDataDir: dir })
-  stub.net.fetch = failWith('下载失败：HTTP 503')
+  // retries:0 → 让用例快、只验证分类与 UI 接线（重试行为本身在 download.test.mjs 里单独验）
+  const { svc } = makeService({
+    userDataDir: dir,
+    downloadPolicy: { retries: 0, backoffMs: [1], stallMs: 5000, connectMs: 1000 }
+  })
+  stub.net.fetch = async () => ({ ok: false, status: 503, headers: { get: () => null }, body: null })
   dialogResponses = [0] // 「重试」
   const target = path.join(dir, 'app', 'vllm-pet.exe')
   fs.mkdirSync(path.dirname(target), { recursive: true })
@@ -241,7 +250,7 @@ test('下载失败 503 → E_DL_HTTP_503，且点「重试」会登记重试请�
  * 重要 3 + 建议 10：安装重试策略
  * ------------------------------------------------------------------ */
 
-test('建议 10 / F：有凭据但未提交 → 状态进 staged（不是 idle），退出时才提交', async () => {
+test('建议 10 / F：有凭据但未提交 → 状态进 staged（不是 idle），退出时才提交', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
@@ -265,7 +274,7 @@ test('建议 10 / F：有凭据但未提交 → 状态进 staged（不是 idle�
   assert.equal(pending.attempts, 2)
 })
 
-test('重要 3：安装未生效（退出码 0）保留凭据，下次退出再试一次', async () => {
+test('重要 3：安装未生效（退出码 0）保留凭据，下次退出再试一次', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
@@ -284,7 +293,7 @@ test('重要 3：安装未生效（退出码 0）保留凭据，下次退出再�
   assert.equal(svc.prepareForQuit(), true, '还有重试余量 → 下次退出再试')
 })
 
-test('重要 3 / A：达到重试上限 → 清凭据并停止自动安装，下次启动能重新检查', async () => {
+test('重要 3 / A：达到重试上限 → 清凭据并停止自动安装，下次启动能重新检查', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
@@ -328,7 +337,7 @@ test('重要 3 / A：达到重试上限 → 清凭据并停止自动安装，下
   )
 })
 
-test('A：进程内到上限时 prepareForQuit 也要收尾（清凭据 + 状态不再是 staged）', async () => {
+test('A：进程内到上限时 prepareForQuit 也要收尾（清凭据 + 状态不再是 staged）', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   const { svc } = makeService({ userDataDir: dir })
   // 让 _staged 指向一个真实的包，再把 attempts 顶到上限
@@ -350,7 +359,7 @@ test('A：进程内到上限时 prepareForQuit 也要收尾（清凭据 + 状态
   assert.match(svc.getLastFailure().detail, /自动重试已停止/)
 })
 
-test('重要 3：提权被拒 → 清凭据停止自动重试，安装包保留', async () => {
+test('重要 3：提权被拒 → 清凭据停止自动重试，安装包保留', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
@@ -372,7 +381,7 @@ test('重要 3：提权被拒 → 清凭据停止自动重试，安装包保留'
   assert.ok(failure.pkgPath, '安装包路径仍要提供给用户手动安装')
 })
 
-test('重要 3：安装包已不存在 → 清凭据停止自动重试', async () => {
+test('重要 3：安装包已不存在 → 清凭据停止自动重试', { timeout: 5000 }, async () => {
   const dir = tmpDir()
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
@@ -387,4 +396,174 @@ test('重要 3：安装包已不存在 → 清凭据停止自动重试', async (
   svc.recover()
   assert.equal(fs.existsSync(path.join(dir, 'update', 'pending.json')), false)
   assert.equal(svc.prepareForQuit(), false)
+})
+
+/* ------------------------------------------------------------------ *
+ * 阶段 2：下载链路 + 取消下载
+ *
+ * 测试纪律（上一轮卡死 14.5h 的教训）：
+ *   1) 假响应一律由消费者的 pull 驱动，**不用 setInterval**（定时器会成为活句柄，进程不退出）；
+ *   2) 不用 sleep/轮询等待，只等事件（onState / 已发生的 promise）；
+ *   3) 每个用例显式 5s 上限。
+ * ------------------------------------------------------------------ */
+
+/** 无限供流的桩响应：pull 驱动、无定时器、无真实等待 */
+function endlessStream({ chunkSize = 1024, total = 8 * 1024 * 1024 } = {}) {
+  const body = new ReadableStream(
+    {
+      pull(controller) {
+        controller.enqueue(new Uint8Array(chunkSize))
+      }
+    },
+    { highWaterMark: 1 }
+  )
+  return {
+    ok: true,
+    status: 200,
+    headers: {
+      get: (name) => (String(name).toLowerCase() === 'content-length' ? String(total) : null)
+    },
+    body
+  }
+}
+
+/** 直接驱动下载阶段（跳过检查/对话框），用于取消与预检测试 */
+function startDownload(svc, dir, { version = '9.9.9', size = 8 * 1024 * 1024 } = {}) {
+  const target = path.join(dir, 'app', 'vllm-pet.exe')
+  fs.mkdirSync(path.dirname(target), { recursive: true })
+  fs.writeFileSync(target, 'existing')
+  return svc._downloadAndStage(
+    { version, pageUrl: 'https://example.com/r' },
+    { kind: 'win-nsis', path: target },
+    { name: `vllm-pet.Setup.${version}.exe`, url: 'https://example.com/pkg.exe', size }
+  )
+}
+
+test('阶段 2：下载中可取消 → 中止请求、清 .part、状态 cancelled（不是 failed）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  let cancelResult = null
+  // 第一个进度事件（第一个 chunk）就取消：完全事件驱动，不睡不轮询
+  const { svc } = makeService({
+    userDataDir: dir,
+    onState: (state) => {
+      if (state.phase === 'downloading' && state.received > 0 && !cancelResult) cancelResult = svc.cancel()
+    }
+  })
+  stub.net.fetch = async () => endlessStream()
+
+  await startDownload(svc, dir)
+
+  assert.ok(cancelResult, '第一块数据到达时应已请求取消')
+  assert.equal(cancelResult.ok, true)
+  const state = svc.getState()
+  assert.equal(state.phase, 'cancelled', '取消不是失败')
+  assert.equal(state.errorCode, null)
+  assert.equal(state.cancelling, false)
+  assert.match(svc.trayItem().label, /已取消/)
+  const updateDir = path.join(dir, 'update')
+  assert.deepEqual(
+    fs.readdirSync(updateDir).filter((f) => f.endsWith('.part')),
+    [],
+    '取消后不得留下 .part'
+  )
+  assert.equal(fs.existsSync(path.join(updateDir, 'vllm-pet-9.9.9.exe')), false)
+  assert.equal(dialogs.length, 0, '取消不弹失败对话框')
+  assert.match(fs.readFileSync(svc.log.logPath, 'utf8'), /E_CANCELLED/)
+})
+
+test('阶段 2：取消只在下载期生效——staged/已就绪不可取消，凭据不被清', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { svc } = makeService({ userDataDir: dir })
+  const pkg = path.join(dir, 'update', 'vllm-pet-9.9.9.exe')
+  fs.mkdirSync(path.dirname(pkg), { recursive: true })
+  fs.writeFileSync(pkg, 'MZ')
+  writeJson(dir, 'pending.json', { version: '9.9.9', pkgPath: pkg, host: 'direct', attempts: 1 })
+  svc.recover()
+  assert.equal(svc.getState().phase, 'staged')
+
+  const res = svc.cancel()
+  assert.equal(res.ok, false)
+  assert.equal(res.reason, 'no-request')
+  assert.equal(svc.getState().phase, 'staged', '状态不得变成 cancelled')
+  assert.equal(svc.getState().cancelling, false)
+  assert.ok(fs.existsSync(path.join(dir, 'update', 'pending.json')), '凭据不能被取消流程清掉')
+  const item = svc.trayItem()
+  assert.equal(item.enabled, false)
+  assert.equal(item.action, 'none')
+  assert.match(item.label, /退出时安装/)
+})
+
+test('阶段 2：取消也能中止检查请求（界面不在检查期给按钮）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { svc } = makeService({ userDataDir: dir })
+  let started = null
+  const startedPromise = new Promise((resolve) => {
+    started = resolve
+  })
+  let seenSignal = null
+  stub.net.fetch = async (_url, init) => {
+    seenSignal = init?.signal
+    started() // 请求已发出 → 立刻让出控制权，不 sleep
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () =>
+        reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      )
+    })
+  }
+  const checking = svc.check({ manual: true })
+  await startedPromise
+  const res = svc.cancel()
+  assert.equal(res.ok, false, '检查期界面不提供取消')
+  assert.equal(res.aborted, true, '请求仍应被中止')
+  await checking
+  assert.equal(seenSignal?.aborted, true)
+})
+
+test('阶段 2：进度节流（≥250ms 或 ≥1% 才推送）与速率字段', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { svc, states } = makeService({ userDataDir: dir })
+  svc._transition('DOWNLOAD_START', { version: '9.9.9' })
+  const before = states.length
+  // 同一百分比下狂推 50 次：不能每次都广播（当前毫秒内不会过 250ms 门槛）
+  for (let i = 1; i <= 50; i++) svc._progress(i, 100_000, 1024)
+  const emitted = states.length - before
+  assert.ok(emitted >= 1, '第一次必须推')
+  assert.ok(emitted <= 3, `节流后不应每个 chunk 都推送（实际 ${emitted} 次）`)
+  assert.equal(svc.getState().received, 50, '状态本身要跟到最新')
+  assert.equal(svc.getState().bps, 1024, '速率要进状态对象（供 update:state 广播）')
+  const beforeJump = states.length
+  svc._progress(50_000, 100_000, 2048) // 百分比跳 50% → 立刻推
+  assert.ok(states.length > beforeJump, '百分比变化 ≥1% 必须推送')
+  assert.equal(states.at(-1).bps, 2048)
+})
+
+test('阶段 2：磁盘余量不足 → E_DISK_LOW，且不发下载请求', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { svc } = makeService({ userDataDir: dir })
+  let fetchCalls = 0
+  stub.net.fetch = async () => {
+    fetchCalls += 1
+    return endlessStream()
+  }
+  const original = fs.statfsSync
+  fs.statfsSync = () => ({ bsize: 4096, bavail: 1 }) // 约 4 KiB 可用
+  try {
+    await startDownload(svc, dir, { size: 191_447_026 })
+  } finally {
+    fs.statfsSync = original
+  }
+  assert.equal(fetchCalls, 0, '余量不足不应开始下载')
+  assert.equal(svc.getState().phase, 'failed')
+  assert.equal(svc.getState().errorCode, 'E_DISK_LOW')
+  assert.match(fs.readFileSync(svc.log.logPath, 'utf8'), /E_DISK_LOW/)
+})
+
+test('阶段 2：启动时清理残留的 .part（取消/断电没删干净）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const leftover = path.join(dir, 'update', 'vllm-pet-9.9.9.exe.part')
+  fs.mkdirSync(path.dirname(leftover), { recursive: true })
+  fs.writeFileSync(leftover, 'partial-bytes')
+  const { svc } = makeService({ userDataDir: dir })
+  svc.recover()
+  assert.equal(fs.existsSync(leftover), false)
 })

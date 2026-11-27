@@ -37,10 +37,12 @@ import {
   stagedPackageName,
   helperScriptName,
   probeScriptName,
-  wscriptPath
+  wscriptPath,
+  diskRequiredBytes,
+  hasEnoughDiskSpace
 } from '../shared/update-core.js'
 import { classifyError, errorInfo, E } from '../shared/update-errors.js'
-import { createUpdateState, statusAfter, trayItemFor, PHASE } from '../shared/update-state.js'
+import { createUpdateState, statusAfter, trayItemFor, canCancel, PHASE } from '../shared/update-state.js'
 import { decideRecovery } from '../shared/update-recovery.js'
 import { UpdateLog } from './update-log.js'
 import { downloadFile, extractZip, findAppBundle } from './download.js'
@@ -88,7 +90,8 @@ export class UpdateService {
     onState,
     parentWindow,
     log,
-    userDataDir
+    userDataDir,
+    downloadPolicy = null
   } = {}) {
     this.repo = repo
     this.getVersion = getVersion || (() => app.getVersion())
@@ -97,6 +100,8 @@ export class UpdateService {
     this.onState = onState || (() => {})
     this.parentWindow = parentWindow || (() => null)
     this.log = log || new UpdateLog({ userDataDir: userDataDir || app.getPath('userData') })
+    /** 下载策略覆盖（仅测试/真机验证用；null = 用 download.js 的默认策略） */
+    this.downloadPolicy = downloadPolicy
     this.state = createUpdateState({ logPath: this.log.logPath })
     /** 已暂存、等退出时安装的更新（Windows 侧才有回执协议） */
     this._staged = null
@@ -106,6 +111,8 @@ export class UpdateService {
     /** 检查队列：串行执行，并发请求排队而不是丢弃 */
     this._checkQueue = []
     this._checkRunning = false
+    /** 当前下载/检查请求的中止句柄（取消用） */
+    this._opAbort = null
     this._lastFailure = null
     this._lastEmit = 0
     this._lastPct = 0
@@ -148,6 +155,8 @@ export class UpdateService {
   recover() {
     // 启动时轮转日志（超过 1 MiB 就换新文件，保留 3 份）
     this.log.rotate()
+    // 上次中断/取消残留的下载临时文件，不留在磁盘上
+    this._cleanupLeftoverParts()
     // 先把助手日志并入主日志（助手是独立进程，只有下次启动才读得到）
     const merged = this.log.mergeHelperLog()
     if (merged > 0) this.log.append('recover', '已并入更新助手日志', { fields: `lines=${merged}` })
@@ -319,7 +328,15 @@ export class UpdateService {
     let failureInfo = null
     try {
       // 只有「拿版本信息」这一步的错误算检查阶段；下载/暂存有自己的分类
-      const release = await this._fetchLatest()
+      // 同时把中止句柄挂到 _opAbort 上：cancel() 可以把检查请求一起中止（界面只在下载期给按钮）
+      const fetchCtrl = new AbortController()
+      this._opAbort = fetchCtrl
+      let release
+      try {
+        release = await this._fetchLatest({ signal: fetchCtrl.signal })
+      } finally {
+        this._opAbort = null
+      }
       const current = this.getVersion()
       if (!isNewerVersion(release.version, current)) {
         this._transition('CHECK_NONE')
@@ -405,10 +422,19 @@ export class UpdateService {
     await this._downloadAndStage(release, target, asset)
   }
 
-  /** 拉取最新 Release 并解析；失败抛错（由 check 统一分类）。net.fetch 走 Chromium 栈，遵循系统代理 */
-  async _fetchLatest() {
+  /**
+   * 拉取最新 Release 并解析；失败抛错（由 check 统一分类）。
+   * net.fetch 走 Chromium 栈，遵循系统代理。
+   * @param {{ signal?: AbortSignal }} [opts] 外部中止信号（cancel() 也能中止检查请求）
+   */
+  async _fetchLatest({ signal: external } = {}) {
     const api = process.env.VLLM_PET_UPDATE_API || releasesApiUrl(this.repo)
     const ctrl = new AbortController()
+    const onExternalAbort = () => ctrl.abort()
+    if (external) {
+      if (external.aborted) ctrl.abort()
+      else external.addEventListener('abort', onExternalAbort, { once: true })
+    }
     const timer = setTimeout(() => ctrl.abort(), CHECK_TIMEOUT_MS)
     try {
       const res = await net.fetch(api, {
@@ -436,6 +462,7 @@ export class UpdateService {
       return release
     } finally {
       clearTimeout(timer)
+      external?.removeEventListener?.('abort', onExternalAbort)
     }
   }
 
@@ -460,6 +487,58 @@ export class UpdateService {
       return exe.endsWith('.AppImage') ? { kind: 'linux-appimage', path: exe } : null
     }
     return null
+  }
+
+  /**
+   * 取消下载（只覆盖下载阶段）。
+   * 返回 { ok, phase }：不可取消时（已就绪/安装中）什么都不断，也不清 pending。
+   */
+  cancel() {
+    const phase = this.state.phase
+    if (!this._opAbort) return { ok: false, reason: 'no-request', phase }
+    if (this.state.cancelling) return { ok: true, phase, already: true }
+    if (!canCancel(this.state)) {
+      // 检查阶段的请求也能被中止（方案 §5.2），但界面只在下载期提供按钮
+      try {
+        this._opAbort.abort('user')
+      } catch {
+        /* 中止失败不致命 */
+      }
+      return { ok: false, reason: 'not-downloading', phase, aborted: true }
+    }
+    this._transition('CANCEL_REQUESTED')
+    this.log.append('download', '用户请求取消下载', { code: E.CANCELLED })
+    try {
+      this._opAbort.abort('user')
+    } catch {
+      /* 中止失败也不能把界面停住：下载层最终会因超时/完成自行结束 */
+    }
+    return { ok: true, phase: this.state.phase }
+  }
+
+  /** 磁盘余量预检（读不到磁盘信息时不拦，宁可让下载失败也不要误报） */
+  _checkDiskSpace(expectedBytes) {
+    const required = diskRequiredBytes(expectedBytes)
+    try {
+      fs.mkdirSync(this.log.updateDir, { recursive: true })
+      const st = fs.statfsSync(this.log.updateDir)
+      const available = Number(st.bsize) * Number(st.bavail ?? st.bfree)
+      if (!Number.isFinite(available) || available <= 0) return { ok: true, available: null, required }
+      return { ok: hasEnoughDiskSpace(available, expectedBytes), available, required }
+    } catch {
+      return { ok: true, available: null, required }
+    }
+  }
+
+  /** 启动时清掉上次遗留的 .part（取消/断电可能没删干净） */
+  _cleanupLeftoverParts() {
+    try {
+      for (const name of fs.readdirSync(this.log.updateDir)) {
+        if (name.endsWith('.part')) fs.rmSync(path.join(this.log.updateDir, name), { force: true })
+      }
+    } catch {
+      /* 目录不存在/不可读：没有可清理的 */
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -490,30 +569,56 @@ export class UpdateService {
         ? `${target.path}.new`
         : path.join(this.log.updateDir, stagedPackageName(release.version, ext))
 
+    // 磁盘余量预检：安装包体积 ×2 + 200 MiB（下载 + 解压/安装期并存）
+    const expectedBytes = Number(asset.size) || 0
+    const disk = this._checkDiskSpace(expectedBytes)
+    if (!disk.ok) {
+      const info = errorInfo(E.DISK_LOW)
+      this._failure(info, 'precheck')
+      this.log.append('precheck', '磁盘余量不足', {
+        code: E.DISK_LOW,
+        fields: `available=${disk.available} required=${disk.required}`
+      })
+      await this._failureDialog(info)
+      return
+    }
+
     this._transition('DOWNLOAD_START', { version: release.version })
     this.log.append('download', '开始下载安装包', {
-      fields: `asset=${asset.name} bytes=${asset.size || 0}`
+      fields: `asset=${asset.name} bytes=${expectedBytes}`
     })
+    // 取消：只覆盖下载阶段——中止请求 → 下载层清理 .part → 状态复位
+    const ctrl = new AbortController()
+    this._opAbort = ctrl
     try {
       // net.fetch 走 Chromium 网络栈：大文件下载同样遵循系统代理（不得换成 Node 原生 fetch）
-      // 注意：下载层的分层超时/重试/体积校验属阶段 2，这里的 timeoutMs 仍是既有行为
-      await downloadFile(
-        asset.url,
-        pkgPath,
-        (received, total) => this._progress(received, total),
-        undefined,
-        net.fetch
-      )
+      const result = await downloadFile(asset.url, pkgPath, {
+        onProgress: (received, total, bps) => this._progress(received, total, bps),
+        signal: ctrl.signal,
+        expectedBytes,
+        fetchImpl: net.fetch,
+        ...(this.downloadPolicy ? { policy: this.downloadPolicy } : {})
+      })
+      this.log.append('download', '下载完成', {
+        fields: `pkg=${path.basename(pkgPath)} bytes=${result.received} retried=${result.retried} resumed=${result.resumed}`
+      })
     } catch (err) {
-      // httpStatus 显式传入：下载层现在只把状态码写进消息，E_DL_HTTP_* 靠它才能定性
       const info = classifyError('download', err, {
-        expectedBytes: asset.size,
+        expectedBytes,
         httpStatus: toNumberOrNull(err?.status ?? err?.statusCode)
       })
+      if (info.code === E.CANCELLED) {
+        // 取消不是失败：清理已由下载层完成，这里只负责复位状态与日志
+        this._transition('CANCEL')
+        this.log.append('download', '已取消下载', { code: E.CANCELLED })
+        return
+      }
       this._failure(info, 'download')
       const action = await this._failureDialog(info)
       if (action === 'retry') this._retryRequested = true
       return
+    } finally {
+      this._opAbort = null
     }
 
     this._transition('DOWNLOAD_DONE')
@@ -844,8 +949,9 @@ export class UpdateService {
   }
 
   /** 进度节流：托盘与面板不该为每一块数据重建一次菜单 */
-  _progress(received, total) {
-    const next = statusAfter(this.state, 'DOWNLOAD_PROGRESS', { received, total })
+  _progress(received, total, bps = 0) {
+    // 进度高频回调：不直接拼状态对象，一定要走状态机（canCancel/cancelling 是派生字段）
+    const next = statusAfter(this.state, 'DOWNLOAD_PROGRESS', { received, total, bps })
     this.state = next
     const now = Date.now()
     const pct = next.total > 0 ? (next.received / next.total) * 100 : 0
