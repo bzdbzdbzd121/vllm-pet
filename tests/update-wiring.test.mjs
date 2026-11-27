@@ -18,6 +18,7 @@ const MAIN = read('src/main/main.js')
 const PRELOAD = read('src/main/preload.cjs')
 const PANEL = read('src/renderer/ui/settings-panel.js')
 const CORE = read('src/shared/update-core.js')
+const DOWNLOAD = read('src/main/download.js')
 
 /** 截取一个方法体（从「两个空格缩进的方法定义」到下一个同缩进的方法/结尾），
  *  用于「在这个方法里不该出现 X」这类断言（避免命中注释里的提及） */
@@ -175,8 +176,30 @@ test('updater: 下载层接线（signal / expectedBytes / 分层超时不再用�
   assert.match(body, /expectedBytes/) // 体积校验与总上限估算
   assert.match(body, /httpStatus/) // E_DL_HTTP_* 可定性
   assert.match(body, /E\.CANCELLED/) // 取消不是失败
-  assert.match(body, /_cleanupLeftoverParts|_checkDiskSpace/) // 预检与清理真正接到流程里
+  assert.match(body, /_checkDiskSpace/) // 磁盘预检接到流程里
+  assert.match(UPDATER, /_cleanupStaleUpdateFiles\(\)/) // 启动清理接到 recover 里
   assert.doesNotMatch(UPDATER, /120_000/, '旧的单一 120s 总超时应已删除')
+})
+
+test('updater: 启动清理规则覆盖旧包/旧 cmd/过期脚本，且跳过 pending 引用', () => {
+  const cleanup = methodBody(UPDATER, '_cleanupStaleUpdateFiles()')
+  // 旧 cmd 与过期助手脚本（用字面量子串，避免正则转义歧义）
+  assert.ok(cleanup.includes('apply-update.*\\.(cmd|vbs)'))
+  assert.match(cleanup, /probe-/) // 一次性探针
+  assert.match(cleanup, /\.part/) // 残留下载临时文件
+  assert.match(cleanup, /pending\?\.pkgPath/) // pending 引用的包要跳过
+  assert.match(cleanup, /pending\?\.scriptPath/)
+  assert.match(cleanup, /pendingPath/) // 协议文件本身也不在清理范围
+})
+
+test('download: 体积校验/续传起点取落盘文件，删除有重试且不影响定性', () => {
+  assert.match(DOWNLOAD, /const onDisk = partBytesOnDisk\(partPath\)/) // 最终体积校验
+  assert.match(DOWNLOAD, /const offset = wantResume \? partBytesOnDisk\(partPath\) : 0/) // 续传起点
+  assert.match(DOWNLOAD, /partBytesOnDisk\(partPath\) !== offset/) // 响应到达后的一致性复查
+  assert.match(DOWNLOAD, /safeRemovePart\(partPath/) // 删除统一走带重试的实现
+  const cancelBranch = /lastError\.code === E\.CANCELLED[\s\S]{0,200}/.exec(DOWNLOAD)[0]
+  assert.match(cancelBranch, /safeRemovePart/)
+  assert.match(cancelBranch, /throw lastError/)
 })
 
 test('settings-panel: 更新区显示阶段与错误码，并在关闭时解订阅', () => {

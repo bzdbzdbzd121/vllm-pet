@@ -5,7 +5,15 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { downloadFile, extractZip, findAppBundle, DOWNLOAD_POLICY, totalCapMsFor } from '../src/main/download.js'
+import {
+  downloadFile,
+  extractZip,
+  findAppBundle,
+  safeRemovePart,
+  partBytesOnDisk,
+  DOWNLOAD_POLICY,
+  totalCapMsFor
+} from '../src/main/download.js'
 
 /**
  * 下载层测试：全部用本地 HTTP 服务，不依赖外网。
@@ -394,7 +402,7 @@ test('downloadFile: 落盘失败 → E_DL_WRITE（不重试）', { timeout: 5000
   await assert.rejects(
     () => downloadFile(url, dest, { policy: { retries: 2, backoffMs: [10, 10] } }),
     (err) => {
-      assert.ok(['E_DL_WRITE', 'E_NET_OFFLINE'].includes(err.code), `unexpected ${err.code}`)
+      assert.equal(err.code, 'E_DL_WRITE')
       assert.equal(err.retryable, false, '落盘类失败不重试')
       return true
     }
@@ -418,4 +426,169 @@ test('extractZip + findAppBundle: 解压并定位 .app', { skip: !HAS_DITTO && '
   const bundle = findAppBundle(extractDir)
   assert.ok(bundle?.endsWith('vllm-pet.app'))
   assert.ok(fs.existsSync(path.join(bundle, 'Contents', 'Info.plist')))
+})
+
+/* ------------------------------------------------------------------ *
+ * 返工 A：体积校验与续传起点都必须来自落盘文件（不是内存计数器）
+ * ------------------------------------------------------------------ */
+
+/** 只发一次「200 头 + 前半段」，之后保持沉默（由停滞看门狗中止） */
+function servePartialThenStall(payload, total, etag) {
+  return listen((req, res) => {
+    const m = /^bytes=(\d+)-$/.exec(String(req.headers.range || ''))
+    const start = m ? Number(m[1]) : 0
+    res.writeHead(m ? 206 : 200, {
+      'content-length': String(total - start),
+      ...(m ? { 'content-range': `bytes ${start}-${total - 1}/${total}` } : {}),
+      etag
+    })
+    if (start === 0) {
+      res.write(payload.subarray(0, 200)) // 只给 200 字节，然后沉默
+      return
+    }
+    res.end(payload.subarray(start))
+  })
+}
+
+test('A：.part 被外部删除后重试 → 按落盘 0 字节整包重下（不能拼出短包）', { timeout: 5000 }, async (t) => {
+  const total = 600
+  const payload = crypto.randomBytes(total)
+  const { server, url } = await servePartialThenStall(payload, total, '"e-del"')
+  t.after(() => closeServer(server))
+
+  const dest = path.join(tmpDir(), 'deleted.bin')
+  const partPath = `${dest}.part`
+  let removed = false
+  const result = await downloadFile(url, dest, {
+    expectedBytes: total,
+    policy: { stallMs: 60, connectMs: 1000, totalCapMs: 30_000, retries: 2, backoffMs: [0, 0] },
+    onProgress: (received) => {
+      // 第一次推进到 200 字节后，模拟「外部把 .part 删了」
+      if (!removed && received >= 200) {
+        removed = true
+        fs.rmSync(partPath, { force: true })
+      }
+    }
+  })
+  assert.equal(removed, true)
+  assert.equal(result.received, total, '返回的字节数必须等于落盘文件大小')
+  assert.equal(fs.statSync(dest).size, total)
+  assert.deepEqual(fs.readFileSync(dest), payload, '内容必须是完整原文')
+})
+
+test('A：.part 在重试期间被外部截断 → 续传起点按落盘大小，不拼坏包', { timeout: 5000 }, async (t) => {
+  const total = 600
+  const payload = crypto.randomBytes(total)
+  const dest = path.join(tmpDir(), 'truncated.bin')
+  let hits = 0
+  const { server, url } = await listen((req, res) => {
+    hits += 1
+    const m = /^bytes=(\d+)-$/.exec(String(req.headers.range || ''))
+    const start = m ? Number(m[1]) : 0
+    if (hits === 1) {
+      res.writeHead(200, { 'content-length': String(total), etag: '"e-trunc"' })
+      res.write(payload.subarray(0, 200))
+      return // 停滞
+    }
+    if (hits === 2) {
+      // 第二次请求到达前把 .part 截断 → 客户端必须发现「请求的 offset 与磁盘不一致」
+      fs.truncateSync(`${dest}.part`, 50)
+      res.writeHead(200, { 'content-length': String(total), etag: '"e-trunc"' })
+      res.write(payload.subarray(0, 50))
+      return // 再次停滞，逼出下一轮重试
+    }
+    res.writeHead(m ? 206 : 200, {
+      'content-length': String(total - start),
+      ...(m ? { 'content-range': `bytes ${start}-${total - 1}/${total}` } : {}),
+      etag: '"e-trunc"'
+    })
+    res.end(payload.subarray(start))
+  })
+  t.after(() => closeServer(server))
+
+  const result = await downloadFile(url, dest, {
+    expectedBytes: total,
+    policy: { stallMs: 60, connectMs: 1000, totalCapMs: 30_000, retries: 3, backoffMs: [0, 0, 0] }
+  })
+  assert.equal(hits, 3, '第一轮停滞、第二轮发现不一致、第三轮完成')
+  assert.equal(result.retried, 2)
+  assert.equal(result.received, total)
+  assert.equal(fs.statSync(dest).size, total)
+  assert.deepEqual(fs.readFileSync(dest), payload, '截断后续传也必须得到完整原文')
+})
+
+test('A：partBytesOnDisk 是唯一事实来源（删/截都能读对）', { timeout: 5000 }, async () => {
+  const p = path.join(tmpDir(), 'x.part')
+  assert.equal(partBytesOnDisk(p), 0, '不存在 = 0')
+  fs.writeFileSync(p, Buffer.alloc(120))
+  assert.equal(partBytesOnDisk(p), 120)
+  fs.truncateSync(p, 40)
+  assert.equal(partBytesOnDisk(p), 40, '外部截断要反映真实大小')
+})
+
+/* ------------------------------------------------------------------ *
+ * 返工 B：.part 删除失败不能改变“取消/失败”的定性
+ * ------------------------------------------------------------------ */
+
+test('B：safeRemovePart 遇 EBUSY 重试后成功；始终失败也不抛异常', { timeout: 5000 }, async () => {
+  const p = path.join(tmpDir(), 'busy.part')
+  fs.writeFileSync(p, 'x')
+  let calls = 0
+  const remove = (target) => {
+    calls += 1
+    if (calls <= 2) throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+    fs.rmSync(target, { force: true })
+  }
+  assert.equal(await safeRemovePart(p, { delaysMs: [0, 0, 0], remove }), true)
+  assert.equal(calls, 3)
+  assert.equal(fs.existsSync(p), false)
+
+  const warnings = []
+  const always = () => {
+    throw Object.assign(new Error('denied'), { code: 'EPERM' })
+  }
+  assert.equal(
+    await safeRemovePart(p, { delaysMs: [0, 0], remove: always, onWarn: (m) => warnings.push(m) }),
+    false
+  )
+  assert.equal(warnings.length, 1, '失败只记日志')
+  // 非占用类错误（例如路径不存在）不重试
+  let once = 0
+  const enoent = () => {
+    once += 1
+    throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+  }
+  assert.equal(await safeRemovePart(p, { delaysMs: [0, 0, 0], remove: enoent }), false)
+  assert.equal(once, 1)
+})
+
+test('B：取消时 .part 删不掉（EBUSY）也必须返回 E_CANCELLED', { timeout: 5000 }, async (t) => {
+  const ctrl = new AbortController()
+  const { server, url } = await listen((req, res) => {
+    res.writeHead(200, { 'content-length': '4096' })
+    res.write(Buffer.alloc(64))
+    req.on('close', () => res.destroy())
+  })
+  t.after(() => closeServer(server))
+
+  const dest = path.join(tmpDir(), 'busy-cancel.bin')
+  const promise = downloadFile(url, dest, {
+    signal: ctrl.signal,
+    expectedBytes: 4096,
+    policy: { stallMs: 5000, connectMs: 1000, totalCapMs: 30_000 },
+    removeOptions: {
+      delaysMs: [0, 0],
+      remove: () => {
+        throw Object.assign(new Error('busy'), { code: 'EBUSY' })
+      }
+    },
+    onProgress: (received) => {
+      if (received >= 64) ctrl.abort('user')
+    }
+  })
+  await assert.rejects(promise, (err) => {
+    assert.equal(err.code, 'E_CANCELLED', '清理失败不能把取消变成“写入失败”')
+    assert.equal(err.retryable, false)
+    return true
+  })
 })

@@ -155,8 +155,8 @@ export class UpdateService {
   recover() {
     // 启动时轮转日志（超过 1 MiB 就换新文件，保留 3 份）
     this.log.rotate()
-    // 上次中断/取消残留的下载临时文件，不留在磁盘上
-    this._cleanupLeftoverParts()
+    // 上次中断/取消残留的下载临时文件与过期脚本，不留在磁盘上（pending 引用的除外）
+    this._cleanupStaleUpdateFiles()
     // 先把助手日志并入主日志（助手是独立进程，只有下次启动才读得到）
     const merged = this.log.mergeHelperLog()
     if (merged > 0) this.log.append('recover', '已并入更新助手日志', { fields: `lines=${merged}` })
@@ -326,10 +326,11 @@ export class UpdateService {
 
     let result
     let failureInfo = null
+    let fetchCtrl = null
     try {
       // 只有「拿版本信息」这一步的错误算检查阶段；下载/暂存有自己的分类
       // 同时把中止句柄挂到 _opAbort 上：cancel() 可以把检查请求一起中止（界面只在下载期给按钮）
-      const fetchCtrl = new AbortController()
+      fetchCtrl = new AbortController()
       this._opAbort = fetchCtrl
       let release
       try {
@@ -352,19 +353,28 @@ export class UpdateService {
         result = { hasUpdate: true, version: release.version }
       }
     } catch (err) {
-      const info = classifyError('check', err, err?._ctx || {})
+      // 用户中止（cancel()）不是失败：不弹框、不切 failed；与 15s 超时严格区分
+      const userAborted = fetchCtrl?.signal?.aborted === true
+      const info = userAborted
+        ? classifyError('check', err, { cancelled: true })
+        : classifyError('check', err, err?._ctx || {})
       this.log.append('check', info.title, { code: info.code, fields: info.detail })
-      this._lastFailure = this._failureOf(info)
-      if (manual) {
-        this._transition('FAIL', { errorCode: info.code })
-        // 关键：对话框不能在这里 await —— 此时 _checkInFlight 仍为 true，
-        // 点「重试」会命中守卫直接 return（用户看到的是一次空操作）。
-        failureInfo = info
-      } else {
-        // 打扰边界：自动检查失败只写日志（不弹窗、不弹气泡、不切失败态）
+      if (info.code === E.CANCELLED) {
         this._transition('RESET')
+        result = { hasUpdate: false, errorCode: info.code }
+      } else {
+        this._lastFailure = this._failureOf(info)
+        if (manual) {
+          this._transition('FAIL', { errorCode: info.code })
+          // 关键：对话框不能在这里 await —— 此时 _checkInFlight 仍为 true，
+          // 点「重试」会命中守卫直接 return（用户看到的是一次空操作）。
+          failureInfo = info
+        } else {
+          // 打扰边界：自动检查失败只写日志（不弹窗、不弹气泡、不切失败态）
+          this._transition('RESET')
+        }
+        result = { hasUpdate: false, errorCode: info.code }
       }
-      result = { hasUpdate: false, errorCode: info.code }
     } finally {
       // 守卫必须先释放：后面的失败对话框（含「重试」）要能真正再跑一次检查
       this._checkInFlight = false
@@ -530,15 +540,59 @@ export class UpdateService {
     }
   }
 
-  /** 启动时清掉上次遗留的 .part（取消/断电可能没删干净） */
-  _cleanupLeftoverParts() {
+  /**
+   * 启动清理（方案 §5.2）：残留 .part、旧 apply-update.cmd、过期助手/探针脚本、无引用的旧安装包。
+   * 硬约束：**pending 引用的安装包与脚本、pending/result/助手日志一律保留**
+   * （安装失败时保留安装包是用户手动安装的退路）。
+   */
+  _cleanupStaleUpdateFiles() {
+    const dir = this.log.updateDir
+    const pending = this.log.readPending()
+    const keep = new Set(
+      [this.log.pendingPath, this.log.resultPath, this.log.helperLogPath, pending?.pkgPath, pending?.scriptPath]
+        .filter((p) => typeof p === 'string' && p)
+        .map((p) => path.resolve(p))
+    )
+    const removed = []
     try {
-      for (const name of fs.readdirSync(this.log.updateDir)) {
-        if (name.endsWith('.part')) fs.rmSync(path.join(this.log.updateDir, name), { force: true })
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue
+        const full = path.resolve(dir, entry.name)
+        if (keep.has(full)) continue
+        const name = entry.name
+        const stale =
+          name.endsWith('.part') ||
+          /^apply-update.*\.(cmd|vbs)$/i.test(name) || // 旧 cmd 助手 + 过期助手脚本
+          /^probe-.*\.(vbs|ok)$/i.test(name) || // 一次性探针
+          /^vllm-pet[-._].*\.(exe|zip|AppImage|deb)$/i.test(name) // 无引用的旧安装包
+        if (!stale) continue
+        try {
+          fs.rmSync(full, { force: true })
+          removed.push(name)
+        } catch {
+          /* 占用中：留给下次启动 */
+        }
       }
     } catch {
       /* 目录不存在/不可读：没有可清理的 */
     }
+    // Linux AppImage 的暂存/临时文件落在目标旁边，不在 updateDir
+    const target = this._installTarget()
+    if (target) {
+      for (const candidate of [`${target.path}.new`, `${target.path}.new.part`]) {
+        if (keep.has(path.resolve(candidate))) continue
+        try {
+          fs.rmSync(candidate, { force: true })
+          removed.push(path.basename(candidate))
+        } catch {
+          /* 同上 */
+        }
+      }
+    }
+    if (removed.length > 0) {
+      this.log.append('recover', '已清理过期的更新残留文件', { fields: `files=${removed.join(',')}` })
+    }
+    return removed
   }
 
   /* ------------------------------------------------------------------ *

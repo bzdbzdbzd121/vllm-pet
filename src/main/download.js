@@ -48,7 +48,8 @@ export function totalCapMsFor(expectedBytes, policy = DOWNLOAD_POLICY) {
  *   expectedBytes?: number,        // GitHub API 的 asset.size；用于校验与总上限估算
  *   policy?: Partial<typeof DOWNLOAD_POLICY>,
  *   resume?: boolean,              // 是否在重试时断点续传
- *   fetchImpl?: typeof fetch       // 主进程传 Electron net.fetch（走系统代理）
+ *   fetchImpl?: typeof fetch,      // 主进程传 Electron net.fetch（走系统代理）
+ *   removeOptions?: { delaysMs?: number[], remove?: (p: string) => void, onWarn?: (m: string) => void }
  * }} [opts]
  * @returns {Promise<{ received: number, retried: number, resumed: boolean }>}
  */
@@ -61,23 +62,23 @@ export async function downloadFile(url, dest, opts = {}) {
 
   try {
     fs.mkdirSync(path.dirname(dest), { recursive: true })
-    // 上次遗留的 .part 没有校验器可用，不能安全续传（要么是失败后没删掉，要么是断电）
-    fs.rmSync(partPath, { force: true })
   } catch (err) {
     throw normalizeError(err, opts.signal)
   }
+  // 上次遗留的 .part 没有校验器可用，不能安全续传（要么是失败后没删掉，要么是断电）
+  await safeRemovePart(partPath, opts.removeOptions)
 
   const capMs = Number(policy.totalCapMs) > 0 ? Number(policy.totalCapMs) : totalCapMsFor(expectedBytes, policy)
   const deadline = Date.now() + capMs
   const startedAt = Date.now()
-  /** 跨重试保留的续传状态：已落盘字节 + 服务端校验器（同一次调用内才可信） */
-  const resumeState = { partBytes: 0, validator: null, appended: false }
+  /** 跨重试保留的续传状态：服务端校验器 + 是否真的续过（字节数一律现读磁盘） */
+  const resumeState = { validator: null, appended: false }
   let retried = 0
   let lastError = null
 
   for (let attempt = 0; attempt <= policy.retries; attempt++) {
     if (opts.signal?.aborted) {
-      fs.rmSync(partPath, { force: true })
+      await safeRemovePart(partPath, opts.removeOptions)
       throw cancelledError(0)
     }
     try {
@@ -93,28 +94,30 @@ export async function downloadFile(url, dest, opts = {}) {
         wantResume,
         resumeState
       })
-      if (resumeState.validator && resumeState.partBytes > bytes) resumeState.partBytes = bytes
-      if (expectedBytes > 0 && bytes !== expectedBytes) {
+      // 最终体积校验也用落盘文件，而不是内存计数器（内存数会被外部删除/截断骗到）
+      const onDisk = partBytesOnDisk(partPath)
+      if (expectedBytes > 0 && onDisk !== expectedBytes) {
         // 截断/超发的包绝不能 rename 成正式文件
-        fs.rmSync(partPath, { force: true })
-        resumeState.partBytes = 0
+        await safeRemovePart(partPath, opts.removeOptions)
         resumeState.validator = null
-        throw downloadError(E.DL_SIZE_MISMATCH, `安装包不完整：收到 ${bytes} / 期望 ${expectedBytes}`, {
-          retryable: true,
-          detail: { received: bytes, expected: expectedBytes }
-        })
+        throw downloadError(
+          E.DL_SIZE_MISMATCH,
+          `安装包不完整：收到 ${onDisk} / 期望 ${expectedBytes}`,
+          { retryable: true, detail: { received: onDisk, expected: expectedBytes } }
+        )
       }
       fs.renameSync(partPath, dest)
-      return { received: bytes, retried, resumed: resumeState.appended === true }
+      return { received: onDisk === 0 ? bytes : onDisk, retried, resumed: resumeState.appended === true }
     } catch (err) {
       lastError = normalizeError(err, opts.signal)
       if (lastError.code === E.CANCELLED) {
-        fs.rmSync(partPath, { force: true })
+        // 取消必须始终是取消：清理失败也不能把结果换成“写入失败”
+        await safeRemovePart(partPath, opts.removeOptions)
         throw lastError
       }
       const canRetry = lastError.retryable === true && attempt < policy.retries
       if (!canRetry) {
-        fs.rmSync(partPath, { force: true })
+        await safeRemovePart(partPath, opts.removeOptions)
         lastError.retried = retried
         throw lastError
       }
@@ -168,7 +171,8 @@ async function runAttempt({
 
   try {
     const headers = { 'User-Agent': 'vllm-pet-updater' }
-    const offset = wantResume ? Math.max(0, resumeState.partBytes || 0) : 0
+    // 续传起点**现读磁盘**：内存计数会被外部删除/截断骗到
+    const offset = wantResume ? partBytesOnDisk(partPath) : 0
     if (offset > 0 && resumeState.validator) {
       headers.Range = `bytes=${offset}-`
       headers['If-Range'] = resumeState.validator
@@ -193,6 +197,22 @@ async function runAttempt({
     }
     if (!res.body) throw downloadError(E.NET_OFFLINE, '响应没有内容', { retryable: true })
 
+    // 发请求到拿到响应头之间，.part 可能被外部删了/截了（杀软、用户、断电恢复）。
+    // 一旦与请求时的 offset 不一致，就丢掉已下载部分重来，绝不拼出一个长度对、内容错的包。
+    if (offset > 0 && partBytesOnDisk(partPath) !== offset) {
+      try {
+        await res.body.cancel?.()
+      } catch {
+        /* 忽略 */
+      }
+      resumeState.validator = null
+      resumeState.appended = false
+      throw downloadError(E.DL_SIZE_MISMATCH, '续传文件已被外部改动，重新下载', {
+        retryable: true,
+        detail: { requestedOffset: offset, onDisk: partBytesOnDisk(partPath) }
+      })
+    }
+
     const etag = res.headers.get?.('etag') || null
     const lastModified = res.headers.get?.('last-modified') || null
     const validator = etag || lastModified || null
@@ -203,7 +223,6 @@ async function runAttempt({
       const range = parseContentRange(res.headers.get?.('content-range'))
       if (range && Number.isFinite(range.start) && range.start !== offset) {
         // 服务端给的区间与本地 .part 不一致 → 丢掉重下（宁可重来，也不要拼出坏包）
-        resumeState.partBytes = 0
         resumeState.validator = null
       } else {
         start = offset
@@ -212,7 +231,6 @@ async function runAttempt({
       }
     } else {
       // 200（不支持 Range 或本来就是全量）→ 从头写
-      resumeState.partBytes = 0
       resumeState.validator = null
     }
     if (validator) resumeState.validator = validator
@@ -228,10 +246,9 @@ async function runAttempt({
     let written = 0
     source.on('data', (chunk) => {
       written += chunk.length
-      resumeState.partBytes = start + written
       touchStall()
       if (typeof onProgress === 'function') {
-        onProgress(resumeState.partBytes, total, speedOf(resumeState.partBytes, startedAt))
+        onProgress(start + written, total, speedOf(start + written, startedAt))
       }
     })
 
@@ -244,7 +261,7 @@ async function runAttempt({
     // 中止可能发生在最后一块之后（例如总上限恰好到点）
     const aborted = abortError(abortKind)
     if (aborted) throw aborted
-    return resumeState.partBytes
+    return start + written
   } finally {
     clearTimeout(connectTimer)
     clearTimeout(capTimer)
@@ -253,7 +270,46 @@ async function runAttempt({
   }
 }
 
-/* ---------------- 错误与工具 ---------------- */
+/* ---------------- 工具 ---------------- */
+
+/** 落盘文件的实际字节数（读不到当作 0）——续传起点与体积校验的唯一事实来源 */
+export function partBytesOnDisk(partPath) {
+  try {
+    return fs.statSync(partPath).size
+  } catch {
+    return 0
+  }
+}
+
+const REMOVE_RETRY_DELAYS_MS = [0, 10, 30]
+const REMOVABLE_ERRNOS = ['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']
+
+/**
+ * 删除 .part（带重试）。
+ * Windows 上杀软/索引器可能瞬时占着句柄（EBUSY/EPERM）：这里吞掉错误，
+ * 因为「取消」必须始终表现为取消，不能因为清理失败就变成「写入失败」。
+ * 删不掉的文件留给启动时清理（recover → _cleanupLeftoverParts）。
+ * @param {string} partPath
+ * @param {{ delaysMs?: number[], remove?: (p: string) => void, onWarn?: (msg: string) => void }} [opts]
+ * @returns {Promise<boolean>} 是否最终删掉/本就不存在
+ */
+export async function safeRemovePart(partPath, opts = {}) {
+  const delays = Array.isArray(opts.delaysMs) ? opts.delaysMs : REMOVE_RETRY_DELAYS_MS
+  const remove = typeof opts.remove === 'function' ? opts.remove : (p) => fs.rmSync(p, { force: true })
+  let lastCode = null
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i] > 0) await sleep(delays[i], null)
+    try {
+      remove(partPath)
+      return true
+    } catch (err) {
+      lastCode = String(err?.code || err?.message || 'unknown')
+      if (!REMOVABLE_ERRNOS.includes(lastCode)) break
+    }
+  }
+  opts.onWarn?.(`清理下载临时文件失败（${lastCode}），留给启动时清理`)
+  return false
+}
 
 function downloadError(code, message, { retryable = false, detail = null, status } = {}) {
   const err = new Error(message)

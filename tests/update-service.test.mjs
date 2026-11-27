@@ -515,8 +515,14 @@ test('阶段 2：取消也能中止检查请求（界面不在检查期给按钮
   const res = svc.cancel()
   assert.equal(res.ok, false, '检查期界面不提供取消')
   assert.equal(res.aborted, true, '请求仍应被中止')
-  await checking
+  const result = await checking
   assert.equal(seenSignal?.aborted, true)
+  // D：中止要归为取消，不能定性成「获取版本信息超时」并弹失败框
+  assert.equal(result.errorCode, 'E_CANCELLED')
+  assert.notEqual(result.errorCode, 'E_CHECK_TIMEOUT')
+  assert.equal(dialogs.length, 0, '中止不弹失败对话框')
+  assert.notEqual(svc.getState().phase, 'failed', '中止不是失败')
+  assert.match(fs.readFileSync(svc.log.logPath, 'utf8'), /E_CANCELLED/)
 })
 
 test('阶段 2：进度节流（≥250ms 或 ≥1% 才推送）与速率字段', { timeout: 5000 }, async () => {
@@ -566,4 +572,71 @@ test('阶段 2：启动时清理残留的 .part（取消/断电没删干净）',
   const { svc } = makeService({ userDataDir: dir })
   svc.recover()
   assert.equal(fs.existsSync(leftover), false)
+})
+
+/* ------------------------------------------------------------------ *
+ * 返工 C：启动清理规则（方案 §5.2）——pending 引用的必须保留
+ * ------------------------------------------------------------------ */
+
+function seedUpdateDir(dir, { withPending = true } = {}) {
+  const updateDir = path.join(dir, 'update')
+  fs.mkdirSync(updateDir, { recursive: true })
+  const mk = (name, body = 'x') => {
+    const p = path.join(updateDir, name)
+    fs.writeFileSync(p, body)
+    return p
+  }
+  const files = {
+    refPkg: mk('vllm-pet-9.9.9.exe'),
+    refScript: mk('apply-update-4242-20261126T000000.vbs'),
+    stalePkg: mk('vllm-pet-9.9.8.exe'),
+    legacyCmd: mk('apply-update.cmd'),
+    staleVbs: mk('apply-update-1-20260101T000000.vbs'),
+    probe: mk('probe-20260101T000000.vbs'),
+    probeOk: mk('probe-20260101T000000.vbs.ok'),
+    part: mk('vllm-pet-9.9.9.exe.part'),
+    unrelated: mk('notes.txt', 'keep me')
+  }
+  if (withPending) {
+    writeJson(dir, 'pending.json', {
+      version: '9.9.9',
+      pkgPath: files.refPkg,
+      scriptPath: files.refScript,
+      host: 'direct',
+      attempts: 1
+    })
+  }
+  return { updateDir, files }
+}
+
+test('C：启动清理——pending 引用的包/脚本保留，旧 cmd/过期脚本/探针/残留 .part 被删', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { updateDir, files } = seedUpdateDir(dir, { withPending: true })
+
+  const { svc } = makeService({ userDataDir: dir })
+  svc.recover()
+
+  for (const name of ['refPkg', 'refScript', 'unrelated']) {
+    assert.ok(fs.existsSync(files[name]), `必须保留 ${path.basename(files[name])}`)
+  }
+  for (const name of ['stalePkg', 'legacyCmd', 'staleVbs', 'probe', 'probeOk', 'part']) {
+    assert.equal(fs.existsSync(files[name]), false, `应清理 ${path.basename(files[name])}`)
+  }
+  // pending/result 这类协议文件不在清理范围内
+  assert.ok(fs.existsSync(path.join(updateDir, 'pending.json')))
+  const log = fs.readFileSync(svc.log.logPath, 'utf8')
+  assert.match(log, /已清理过期的更新残留文件/)
+})
+
+test('C：无 pending 时旧安装包与脚本全部清理（不碰无关文件）', { timeout: 5000 }, async () => {
+  const dir = tmpDir()
+  const { files } = seedUpdateDir(dir, { withPending: false })
+
+  const { svc } = makeService({ userDataDir: dir })
+  svc.recover()
+
+  for (const name of ['refPkg', 'refScript', 'stalePkg', 'legacyCmd', 'staleVbs', 'probe', 'probeOk', 'part']) {
+    assert.equal(fs.existsSync(files[name]), false, `应清理 ${path.basename(files[name])}`)
+  }
+  assert.ok(fs.existsSync(files.unrelated), '不认识的文件不能删')
 })
