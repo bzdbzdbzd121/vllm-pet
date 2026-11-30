@@ -48,7 +48,16 @@ const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'updsvc-'))
 function stagedPkg(dir, version = '9.9.9') {
   const file = path.join(dir, 'update', `vllm-pet-${version}.exe`)
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, 'MZ' + 'x'.repeat(16))
+  // 必须是「真能 spawn 的可执行文件」：prepareForQuit() 会 spawn 这个路径，
+  // 而 Windows 上 spawn 一个假的 .exe 会立刻失败（CreateProcess 报 BAD_EXE_FORMAT），
+  // POSIX 上同样的失败是异步上报的 —— 用假文件会让 prepareForQuit() 的返回值随平台变化。
+  if (process.platform === 'win32') {
+    const systemRoot = process.env.SystemRoot || process.env.windir || 'C:\\Windows'
+    // whoami.exe：合法 PE、对未知开关立刻报错退出，且不会像 where.exe /S 那样递归扫 PATH
+    fs.copyFileSync(path.join(systemRoot, 'System32', 'whoami.exe'), file)
+  } else {
+    fs.writeFileSync(file, '#!/bin/sh\nexit 0\n', { mode: 0o755 })
+  }
   return file
 }
 
