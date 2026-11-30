@@ -40,6 +40,18 @@ const { UpdateService } = await import('../src/main/updater.js')
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'updsvc-'))
 
+/**
+ * 造一个**真实存在**的暂存安装包，供 pending.pkgPath 用。
+ * 为什么不用 '/bin/true'：那类路径只在 POSIX 上存在，Windows / macOS runner 上
+ * 会让「安装包不存在」分支抢先命中（释放凭据），断言"保留凭据"就会失败。
+ */
+function stagedPkg(dir, version = '9.9.9') {
+  const file = path.join(dir, 'update', `vllm-pet-${version}.exe`)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, 'MZ' + 'x'.repeat(16))
+  return file
+}
+
 /** 当前测试用到的对话框应答队列（index 对应按钮位置） */
 let dialogResponses = []
 let dialogs = []
@@ -204,7 +216,8 @@ test('自动检查失败：不弹窗、不进入失败态、仍记录检查时�
 
 test('Windows 暂存：脚本与凭据落在注入的 userDataDir，且不写 committedAt（未提交）', { timeout: 5000 }, async () => {
   const dir = tmpDir()
-  const { svc } = makeService({ userDataDir: dir })
+  // 显式注入「探针失败」：真机上探针会成功（host=wscript），本用例要验的是降级分支的文件落盘
+  const { svc } = makeService({ userDataDir: dir, probeHost: async () => false })
   const setup = path.join(dir, 'download', 'vllm-pet-9.9.9.exe')
   fs.mkdirSync(path.dirname(setup), { recursive: true })
   fs.writeFileSync(setup, 'MZ' + 'x'.repeat(16))
@@ -222,7 +235,7 @@ test('Windows 暂存：脚本与凭据落在注入的 userDataDir，且不写 co
   assert.equal(pending.resultPath, path.join(dir, 'update', 'result.json'))
   assert.equal(pending.scriptPath.startsWith(path.join(dir, 'update') + path.sep), true)
   assert.match(path.basename(pending.scriptPath), /^apply-update-\d+-.+\.vbs$/)
-  assert.equal(pending.host, 'direct', '非 Windows 上探针必失败 → 降级宿主')
+  assert.equal(pending.host, 'direct', '注入 probeHost=false → 固定走降级宿主（跨平台一致）')
   assert.equal(pending.committedAt, undefined, '暂存不算提交')
   assert.equal(svc.getState().phase, 'staged')
   // 脚本正文就绪，且暂存不启动任何进程（此处只校验文件存在与内容）
@@ -275,9 +288,10 @@ test('下载失败 503 → E_DL_HTTP_503，且点「重试」会登记重试请�
 
 test('建议 10 / F：有凭据但未提交 → 状态进 staged（不是 idle），退出时才提交', { timeout: 5000 }, async () => {
   const dir = tmpDir()
+  const pkg = stagedPkg(dir)
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
-    pkgPath: '/bin/true',
+    pkgPath: pkg,
     host: 'direct',
     attempts: 1
   })
@@ -299,9 +313,10 @@ test('建议 10 / F：有凭据但未提交 → 状态进 staged（不是 idle�
 
 test('重要 3：安装未生效（退出码 0）保留凭据，下次退出再试一次', { timeout: 5000 }, async () => {
   const dir = tmpDir()
+  const pkg = stagedPkg(dir)
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
-    pkgPath: '/bin/true',
+    pkgPath: pkg,
     host: 'direct',
     committedAt: '2026-11-26T08:00:00Z',
     attempts: 1
@@ -318,9 +333,10 @@ test('重要 3：安装未生效（退出码 0）保留凭据，下次退出再�
 
 test('重要 3 / A：达到重试上限 → 清凭据并停止自动安装，下次启动能重新检查', { timeout: 5000 }, async () => {
   const dir = tmpDir()
+  const pkg = stagedPkg(dir)
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
-    pkgPath: '/bin/true',
+    pkgPath: pkg,
     host: 'direct',
     committedAt: '2026-11-26T08:00:00Z',
     attempts: 3
@@ -337,7 +353,7 @@ test('重要 3 / A：达到重试上限 → 清凭据并停止自动安装，下
   // A 的收尾：清凭据/回执，保留安装包（供手动安装）
   assert.equal(fs.existsSync(path.join(dir, 'update', 'pending.json')), false)
   assert.equal(fs.existsSync(path.join(dir, 'update', 'result.json')), false)
-  assert.equal(decision.pkgPath, '/bin/true')
+  assert.equal(decision.pkgPath, pkg)
 
   // 界面不再说「退出时会安装」：state 是 failed，不是 staged
   assert.equal(svc.getState().phase, 'failed')
@@ -362,6 +378,7 @@ test('重要 3 / A：达到重试上限 → 清凭据并停止自动安装，下
 
 test('A：进程内到上限时 prepareForQuit 也要收尾（清凭据 + 状态不再是 staged）', { timeout: 5000 }, async () => {
   const dir = tmpDir()
+  const pkg = stagedPkg(dir)
   const { svc } = makeService({ userDataDir: dir })
   // 让 _staged 指向一个真实的包，再把 attempts 顶到上限
   svc._staged = {
@@ -369,11 +386,11 @@ test('A：进程内到上限时 prepareForQuit 也要收尾（清凭据 + 状态
     restored: true,
     host: 'direct',
     version: '9.9.9',
-    pkgPath: '/bin/true',
+    pkgPath: pkg,
     attempts: 3
   }
   svc._transition('RESTORE_STAGED', { version: '9.9.9' })
-  writeJson(dir, 'pending.json', { version: '9.9.9', pkgPath: '/bin/true', host: 'direct', attempts: 3 })
+  writeJson(dir, 'pending.json', { version: '9.9.9', pkgPath: pkg, host: 'direct', attempts: 3 })
 
   assert.equal(svc.prepareForQuit(), false)
   assert.equal(svc._staged, null)
@@ -384,9 +401,10 @@ test('A：进程内到上限时 prepareForQuit 也要收尾（清凭据 + 状态
 
 test('重要 3：提权被拒 → 清凭据停止自动重试，安装包保留', { timeout: 5000 }, async () => {
   const dir = tmpDir()
+  const pkg = stagedPkg(dir)
   writeJson(dir, 'pending.json', {
     version: '9.9.9',
-    pkgPath: '/bin/true',
+    pkgPath: pkg,
     host: 'direct',
     committedAt: '2026-11-26T08:00:00Z',
     attempts: 1
@@ -818,12 +836,16 @@ test('阶段 3：无法自替换的形态 → E_UNSUPPORTED_INSTALL（不再拿�
 })
 
 test('阶段 3：有匹配资产但目标不可替换 → E_NO_ASSET 之外的情况要分开报', { timeout: 5000 }, async () => {
-  const dir = tmpDir()
-  // AppImage 形态，但资产里没有 AppImage（只有 .exe）→ 无匹配资产
-  const { svc } = makeService({ userDataDir: dir, exe: '/opt/vllm-pet.AppImage' })
-  await svc._promptAndRun(RELEASE, '0.3.4')
-  assert.equal(svc.getLastFailure().code, 'E_NO_ASSET')
-  assert.match(dialogs[0].detail, /没有可用的安装包/)
+  // 本用例的场景是「Linux 的 AppImage 形态」：必须固定 platform=linux，
+  // 否则在 macOS / Windows 上 _installTarget() 会先判成别的形态（E_UNSUPPORTED_INSTALL）
+  await withPlatformAsync('linux', async () => {
+    const dir = tmpDir()
+    // AppImage 形态，但资产里没有 AppImage（只有 .exe）→ 无匹配资产
+    const { svc } = makeService({ userDataDir: dir, exe: '/opt/vllm-pet.AppImage' })
+    await svc._promptAndRun(RELEASE, '0.3.4')
+    assert.equal(svc.getLastFailure().code, 'E_NO_ASSET')
+    assert.match(dialogs[0].detail, /没有可用的安装包/)
+  })
 })
 
 test('阶段 3：重试安装——用保留的包重新暂存并请求退出（不依赖 pending）', { timeout: 5000 }, async () => {
