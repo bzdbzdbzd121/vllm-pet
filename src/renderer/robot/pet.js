@@ -17,6 +17,14 @@ const CELEBRATE_MS = 950
  */
 const LEAVE_VERIFY_COALESCE_MS = 100
 
+/* ---------------- 阶段 0 取证用的日志格式化（只在 VLLM_PET_DEBUG_HOVER=1 时被调用） ---------------- */
+/** 事件时间戳（DOMHighResTimeStamp）→ 一位小数的毫秒文本；缺失/非法给 '-' */
+const fmtTs = (ts) => (Number.isFinite(Number(ts)) ? Number(ts).toFixed(1) : '-')
+/** 命中矩形 → [left,top,right,bottom]（一位小数）；没有矩形给 '-' */
+const fmtRect = (r) => (r
+  ? `[${Number(r.left).toFixed(1)},${Number(r.top).toFixed(1)},${Number(r.right).toFixed(1)},${Number(r.bottom).toFixed(1)}]`
+  : '-')
+
 /**
  * 把地面阴影（.r-shadow）从皮肤 SVG 中剥离成独立 SVG：
  * 整体浮动动画在 HTML 包装层（GPU 合成）上进行，阴影必须留在地面不能跟着飘。
@@ -64,7 +72,11 @@ export class PetView {
     this.onDebug = null // 由入口注入：诊断日志通道（VLLM_PET_DEBUG_HOVER=1 才有）
     this._debugHover = false
     this._leaveSeq = 0
-    this._leaveVerify = null // { at, count }：合并窗内最近一次离开确认（≤100ms 短路）
+    // { at, count, inFlight, token }：合并窗内最近一次离开确认（≤100ms 短路）。
+    // 阶段 0 起多记 inFlight/token 两个**只用于日志**的字段：结算时把 inFlight 置 false，
+    // 好让现场日志能读出「窗内被丢弃的 leave（dirty）+ 是否还有在飞确认」。判定只看 at/count。
+    this._leaveVerify = null
+    this._leaveVerifyToken = 0
 
     this.stage = document.createElement('div')
     this.stage.className = 'pet-stage st-idle'
@@ -217,7 +229,7 @@ export class PetView {
     this.stage.style.setProperty('--hover-opacity', String(opacity))
     this.stage.classList.toggle('hover-fade-enabled', enabled)
     // 关闭时一并清掉锁存，否则「关→开」会把关闭前的悬停状态带回来
-    if (!enabled) this.clearHoverFade()
+    if (!enabled) this.clearHoverFade('fade-disabled')
   }
 
   /**
@@ -245,20 +257,21 @@ export class PetView {
     // 指针离开容器（含快速移出窗口）、触摸被系统打断（pointercancel）→ 复位。
     // 穿透会话里这两个事件不可信（窗口 setIgnoreMouseEvents 时命中测试不认这扇窗，
     // Windows 上可能「手一停就补发一个 leave」）→ 交给 _onPointerLeave 向主进程确认真实光标。
-    this.container.addEventListener('pointerleave', () => this._onPointerLeave('pointerleave'))
-    this.container.addEventListener('pointercancel', () => this._onPointerLeave('pointercancel'))
+    // 事件对象只用于诊断日志（timeStamp），不参与判定。
+    this.container.addEventListener('pointerleave', (e) => this._onPointerLeave('pointerleave', e))
+    this.container.addEventListener('pointercancel', (e) => this._onPointerLeave('pointercancel', e))
     // 失焦 / 页面隐藏（最小化、切桌面、锁屏）→ 复位，并允许下个 pointerover 重新建立。
     // 穿透会话里**不清**：穿透窗口几乎不会获得焦点，靠 blur 会误清且不会自愈；
     // 「离开窗口/隐藏/最小化/锁屏」由主进程推送 null 或停轮询负责（阶段 0 裁决 §2.3 规则 5）。
     window.addEventListener('blur', () => {
       if (this._clickThroughHover) return
-      this.clearHoverFade()
+      this.clearHoverFade('blur')
       this._hoverOverArmed = true
     })
     document.addEventListener('visibilitychange', () => {
       if (!document.hidden) return
       if (this._clickThroughHover) return
-      this.clearHoverFade()
+      this.clearHoverFade('hidden')
       this._hoverOverArmed = true
     })
     this._watchContainerResize()
@@ -370,12 +383,12 @@ export class PetView {
     this._clickThroughHover = next
     this._leaveSeq += 1 // 会话切换后，旧的「离开确认」结果作废
     this._leaveVerify = null
-    this._dbg(`mode: clickThroughHover=${next}`)
+    this._dbg(`mode: clickThroughHover=${next} seq=${this._leaveSeq}`)
     if (next) {
       this._systemEventReported = false // 新会话：事件源可以再上报一次存活证明
       return
     }
-    this.clearHoverFade()
+    this.clearHoverFade('session-end')
     this._hoverOverArmed = true
   }
 
@@ -413,8 +426,11 @@ export class PetView {
     const onPanel = Boolean(e?.target?.closest?.('.pet-settings'))
     this._noteSystemEvent(e)
     const over = !onPanel && containsPoint(rect, e?.clientX, e?.clientY)
-    this._dbg(`pointer: (${e?.clientX},${e?.clientY}) onPanel=${onPanel} → over=${over}`)
     this._setHovering(over, 'pointer')
+    // 阶段 0 取证字段：事件时间戳 + 矩形四边 + 代次（惰性构造，关闭诊断时零开销）。
+    // seq 取本次事件处理**之后**的代次：现场要用它判断「这条 move 是否已把在飞确认作废」。
+    this._dbgLazy(() => `pointer: (${e?.clientX},${e?.clientY}) onPanel=${onPanel} → over=${over}`
+      + ` ts=${fmtTs(e?.timeStamp)} rect=${fmtRect(rect)} seq=${this._leaveSeq}`)
   }
 
   /**
@@ -440,12 +456,15 @@ export class PetView {
     if (next === this._hovering) return
     this._hovering = next
     this.stage.classList.toggle('is-hovering', next)
-    this._dbg(`latch: hovering=${next}${why ? ` by=${why}` : ''}`)
+    this._dbgLazy(() => `latch: hovering=${next}${why ? ` by=${why}` : ''} seq=${this._leaveSeq}`)
   }
 
   /** 清除悬停锁存（失焦/锁屏/页面隐藏/关闭开关/确认离开时调用） */
   clearHoverFade(reason = '') {
-    if (this._hovering) this._dbg(`clear${reason ? ` reason=${reason}` : ''}${this._clearStack()}`)
+    // 每次清状态都必须能追到原因（附录 B4）；seq/rect 是阶段 0 为对齐时间线追加的字段。
+    if (this._hovering) {
+      this._dbgLazy(() => `clear${reason ? ` reason=${reason}` : ''} seq=${this._leaveSeq} rect=${fmtRect(this._hoverRect)}${this._clearStack()}`)
+    }
     this._setHovering(false, reason ? `clear:${reason}` : 'clear')
   }
 
@@ -464,6 +483,14 @@ export class PetView {
     } catch { /* 日志失败不影响状态机 */ }
   }
 
+  /** 诊断日志（惰性）：只有打开时才构造消息，热路径（每条 pointermove）不产生字符串垃圾 */
+  _dbgLazy(build) {
+    if (!this._debugHover) return
+    try {
+      this.onDebug?.(build())
+    } catch { /* 日志失败不影响状态机 */ }
+  }
+
   /** 打开诊断日志（入口按 VLLM_PET_DEBUG_HOVER 决定；默认关闭） */
   setDebugHover(on) {
     this._debugHover = !!on
@@ -476,22 +503,26 @@ export class PetView {
    * Windows 上「手一停就补发 pointerleave」会让淡化在停顿后自己消失（v0.3.2 用户症状）。
    * 确认失败/超时也复位（fail-closed，宁可多恢复一次不透明）。
    */
-  _onPointerLeave(kind) {
+  _onPointerLeave(kind, e) {
     if (!this._clickThroughHover) {
+      this._dbgLazy(() => `leave(${kind}) ts=${fmtTs(e?.timeStamp)} seq=${this._leaveSeq} → 指针模式直接清`)
       this.clearHoverFade(kind)
       return
     }
-    this._verifyLeave(kind)
+    this._verifyLeave(kind, e)
   }
 
   /** 穿透会话的离开确认：主进程单次采样，报告「不在窗口内/未知」才复位 */
-  _verifyLeave(kind) {
+  _verifyLeave(kind, e) {
     // 100ms 合并：leave 风暴（Windows 停顿即补发）只发起一次确认，避免放大 IPC 与采样次数。
     // 合并掉的那几次不会漏清状态：正在飞的那次确认若判到窗外照样会清。
     const nowMs = Date.now()
     if (this._leaveVerify && nowMs - this._leaveVerify.at < LEAVE_VERIFY_COALESCE_MS) {
       this._leaveVerify.count += 1
-      this._dbg(`leave-verify(${kind}) 合并（${nowMs - this._leaveVerify.at}ms 内第 ${this._leaveVerify.count} 次）`)
+      // 阶段 0 取证：count>1 即「窗内确有被丢弃的 leave」（阶段 2 的 dirty 补发信号，今天只观察）。
+      this._dbgLazy(() => `leave-verify(${kind}) 合并（${nowMs - this._leaveVerify.at}ms 内第 ${this._leaveVerify.count} 次）`
+        + ` ts=${fmtTs(e?.timeStamp)} seq=${this._leaveSeq} count=${this._leaveVerify.count}`
+        + ` dirty=${this._leaveVerify.count > 1} inFlight=${this._leaveVerify.inFlight}`)
       return
     }
     const seq = ++this._leaveSeq
@@ -510,17 +541,34 @@ export class PetView {
       clear(`${kind}-unverifiable`)
       return
     }
-    this._leaveVerify = { at: nowMs, count: 1 }
-    this._dbg(`leave-verify(${kind}) → 询问主进程`)
+    const token = ++this._leaveVerifyToken
+    this._leaveVerify = { at: nowMs, count: 1, inFlight: true, token }
+    this._dbgLazy(() => `leave-verify(${kind}) → 询问主进程 ts=${fmtTs(e?.timeStamp)} seq=${seq}`
+      + ` count=1 dirty=false inFlight=true`)
     pending.then(
       (state) => {
+        this._markLeaveSettled(token)
         if (seq !== this._leaveSeq) return
         if (!state || !state.clickThrough) { clear(`${kind}-session-ended`); return }
         if (!state.cursor) { clear(`${kind}-outside`); return }
-        this._dbg(`leave-verify(${kind}) → 主进程确认光标仍在窗口内，保持淡化`)
+        this._dbgLazy(() => `leave-verify(${kind}) → 主进程确认光标仍在窗口内，保持淡化`
+          + ` seq=${this._leaveSeq} count=${this._leaveVerify?.count ?? 0} dirty=${(this._leaveVerify?.count ?? 0) > 1} inFlight=false`)
       },
-      () => clear(`${kind}-verify-failed`)
+      () => {
+        this._markLeaveSettled(token)
+        clear(`${kind}-verify-failed`)
+      }
     )
+  }
+
+  /**
+   * 阶段 0 取证：把「在飞确认」标记为已结算。**只写日志字段**，不参与任何判定
+   * （判定只看 `_leaveVerify.at` 的合并窗与 `_leaveSeq` 的代次）。
+   * token 不匹配说明这条确认已被会话切换/新确认取代，不该改状态。
+   */
+  _markLeaveSettled(token) {
+    if (!this._leaveVerify || this._leaveVerify.token !== token) return
+    this._leaveVerify.inFlight = false
   }
 
   _applyBobDuration() {

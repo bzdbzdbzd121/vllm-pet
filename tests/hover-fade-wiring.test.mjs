@@ -515,6 +515,55 @@ test('诊断日志：VLLM_PET_DEBUG_HOVER 打开时输出状态源与清状态�
   assert.match(all, /调用栈/, '清状态必须带调用栈')
 })
 
+test('阶段 0 诊断字段：时间戳 / 矩形四边 / 代次 / 合并窗 count,dirty,inFlight / 清状态原因', async () => {
+  const { pet, container, doc } = loadPet({ boxes: BOXES })
+  const lines = []
+  pet.onDebug = (m) => lines.push(m)
+  pet.setDebugHover(true)
+
+  // 指针判定：事件时间戳 + 矩形四边 + 代次（现场只能靠这些字段对齐时间线）
+  const cleared = (reason) => lines.some((l) => l.startsWith(`clear reason=${reason}`))
+  container.dispatch('pointermove', { clientX: 120, clientY: 114, timeStamp: 1234.5, target: { closest: () => null } })
+  const moveLine = lines.find((l) => l.startsWith('pointer: (120,114)'))
+  assert.ok(moveLine, '指针判定行必存在')
+  assert.match(moveLine, /ts=1234\.5/)
+  assert.match(moveLine, /rect=\[36\.0,5\.0,204\.0,280\.0\]/)
+  assert.match(moveLine, /seq=1/)
+  assert.match(lines.find((l) => l.startsWith('latch: hovering=true')), /seq=1/)
+
+  // 穿透会话：第一次确认“光标仍在窗内”→ 结算为 inFlight=false；
+  // 同窗内第二条 leave 被合并丢弃 → 日志里必须能读出 count=2 dirty=true inFlight=false
+  pet.setClickThroughHover(true)
+  let release
+  pet.onVerifyLeave = () => new Promise((r) => { release = r })
+  container.dispatch('pointerleave', { timeStamp: 2000 })
+  release({ clickThrough: true, cursor: { nx: 0.5, ny: 0.4 } })
+  await new Promise((r) => setTimeout(r, 0))
+  container.dispatch('pointercancel', { timeStamp: 2050 })
+  const mergeLine = lines.find((l) => /leave-verify\(pointercancel\) 合并/.test(l))
+  assert.ok(mergeLine, '合并事件必须出现在日志里')
+  assert.match(mergeLine, /count=2/)
+  assert.match(mergeLine, /dirty=true/, 'dirty=true 就是「窗内确有被丢弃的 leave」')
+  assert.match(mergeLine, /inFlight=false/, '前一条确认已结算，此时无在飞确认')
+  assert.match(mergeLine, /ts=2050/)
+
+  // 清状态原因（附录 B4）：每一条清除路径都必须自报原因。
+  // 退出会话清一次（此刻仍是悬停态；穿透会话内 blur/hidden 不复位，先退会话才能测）
+  pet.setClickThroughHover(false)
+  assert.ok(cleared('session-end'), '退出穿透会话必须带原因')
+
+  container.dispatch('pointermove', { clientX: 120, clientY: 114, timeStamp: 3000, target: { closest: () => null } })
+  pet.setHoverFade({ enabled: false })
+  assert.ok(cleared('fade-disabled'), '关闭悬停淡化必须带原因')
+
+  pet.setHoverFade({ enabled: true })
+  container.dispatch('pointermove', { clientX: 120, clientY: 114, timeStamp: 4000, target: { closest: () => null } })
+  doc.hidden = true
+  doc.dispatch('visibilitychange')
+  assert.ok(cleared('hidden'), '页面隐藏必须带原因')
+  doc.hidden = false
+})
+
 test('穿透会话：退出后重新武装 pointerover（指针静止也能恢复判定）', () => {
   const { pet, container } = loadPet({ boxes: BOXES })
   // 先把一次性的 pointerover 吃掉（模拟「加载时已经用过一次」）

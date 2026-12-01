@@ -4,6 +4,8 @@
  * 环境变量：
  *   VLLM_PET_DEV=1    加载 vite dev server（http://localhost:5173/pet.html）
  *   VLLM_PET_SMOKE=1  冒烟模式：临时 userData、隐藏窗口、截图后自动退出
+ *   VLLM_PET_PROBE_TIMELINE=1  时间线探针模式（阶段 0 取证）：临时 userData、**可见**窗口、
+ *     关闭后台节流，跑完 opacity 时间线后自动退出（入口：scripts/probe-hover-timeline.mjs）
  */
 import {
   app,
@@ -24,6 +26,7 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { ConfigStore } from './config-store.js'
 import { createHoverMonitor, shouldRunHoverMonitor } from './hover-monitor.js'
+import { runHoverTimelineProbe } from './hover-timeline-probe.js'
 import { PollerService } from './poller-service.js'
 import { UpdateService } from './updater.js'
 
@@ -41,8 +44,18 @@ function windowSize(config) {
   return [Math.round(BASE_W * scale), Math.round((BASE_H + extra) * scale)]
 }
 
-const SMOKE = process.env.VLLM_PET_SMOKE === '1'
+// 时间线探针：沿用冒烟的「临时 userData + 不启托盘/更新」，但窗口必须可见（隐藏窗口会节流渲染与定时器）
+const PROBE_TIMELINE = process.env.VLLM_PET_PROBE_TIMELINE === '1'
+const SMOKE = process.env.VLLM_PET_SMOKE === '1' || PROBE_TIMELINE
+// 只属于冒烟截图的自动退出路径：探针模式自己控制时长
+const HEADLESS_SMOKE = SMOKE && !PROBE_TIMELINE
 const DEV = process.env.VLLM_PET_DEV === '1'
+
+if (PROBE_TIMELINE) {
+  // 160ms 级的时间线不能被后台节流扭曲；只在探针模式追加，正常运行零影响
+  app.commandLine.appendSwitch('disable-renderer-backgrounding')
+  app.commandLine.appendSwitch('disable-background-timer-throttling')
+}
 
 if (SMOKE) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vllm-pet-smoke-'))
@@ -177,7 +190,7 @@ function createWindow() {
     resizable: false,
     skipTaskbar: true,
     hasShadow: false,
-    show: !SMOKE,
+    show: !HEADLESS_SMOKE,
     alwaysOnTop: config.window?.alwaysOnTop !== false,
     opacity: config.window?.opacity ?? 1,
     webPreferences: {
@@ -213,7 +226,8 @@ function createWindow() {
     hoverMode = false
     win = null
   })
-  if (SMOKE) runSmokeCapture()
+  if (HEADLESS_SMOKE) runSmokeCapture()
+  if (PROBE_TIMELINE) runTimelineProbeCapture()
   return win
 }
 
@@ -637,6 +651,29 @@ function runSmokeCapture() {
         app.exit(1)
       }
     }, 2500)
+  })
+}
+
+/* ---------------- 时间线探针模式 ---------------- */
+/**
+ * 阶段 0 取证：把可见窗口下的 opacity 时间线跑一遍，逐场景打印 HOVER-TIMELINE-DATA 行。
+ * 判定（阈值 / 红绿）在 scripts/probe-hover-timeline.mjs，主进程只负责跑场景与退出码。
+ */
+function runTimelineProbeCapture() {
+  const deadline = setTimeout(() => {
+    console.error('[probe-timeline] 超时：场景未跑完')
+    app.exit(1)
+  }, 60000)
+  win.webContents.once('did-finish-load', async () => {
+    try {
+      await runHoverTimelineProbe(win, { root: ROOT, log: (m) => console.log(m), error: (m) => console.error(m) })
+      clearTimeout(deadline)
+      app.exit(0)
+    } catch (err) {
+      console.error('[probe-timeline] 运行失败', err)
+      clearTimeout(deadline)
+      app.exit(1)
+    }
   })
 }
 
