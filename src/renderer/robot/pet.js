@@ -414,14 +414,22 @@ export class PetView {
    */
   setExternalCursor(payload) {
     if (!this._clickThroughHover) return false
-    // 跨来源仲裁：主进程的光标采样比「离开确认」更新 —— 它一到，在飞的裁决与待补发一律作废。
+    // 跨来源仲裁：主进程的光标采样比「离开确认」更新 —— 它一到，在飞的裁决必须作废，
     // 否则会出现双向竞态：external 已判「窗外」清掉淡化，旧裁决（矩形内）回来又点亮；
     // 或 external 已判「矩形内」，旧裁决（窗外）回来把它清掉。
-    this._clearLeaveFlush()
+    //
+    // ⚠️ 这里**只能作废在飞裁决，不能动合并窗**（at/count/dirty）：
+    // 真实接线里每次确认都会伴随一次 external 推送（`hover:cursor:get` → `sync()` → `emit(payload, true, 'sync')`），
+    // 若在推送里重置窗基准，下一条 leave 会被当成「窗外的第一条」立刻再发一次 IPC，
+    // 风暴期反而膨胀到 ~200 次/秒（实测 5ms 风暴 200 次）。
+    this._invalidateLeaveVerify()
     const nx = Number(payload?.nx)
     const ny = Number(payload?.ny)
     if (!payload || !Number.isFinite(nx) || !Number.isFinite(ny)) {
       this._dbg('external: null（主进程报「不在窗口内/未知」）')
+      // external 已给出「不在窗口内」这个**结论**：撤掉待补发与 dirty（窗基准保留，不影响后续合并）
+      this._cancelLeaveTimer()
+      this._leaveState().dirty = false
       this.clearHoverFade('external-null')
       return false
     }
@@ -653,14 +661,24 @@ export class PetView {
   }
 
   /**
-   * 清掉离开确认的一切待办（在飞结果作废 + 取消补发 + 丢 dirty）。
+   * 只作废**在飞的**离开裁决（epoch++ / inFlight=false），**不动合并窗基准**（at/count/dirty/timer）。
+   * 给「有更新的同源/异构证据到达」的入口用（目前是 external 光标推送）。
+   * 不重置 at 的原因见 setExternalCursor：重置会让合并窗失效、IPC 反向膨胀。
+   */
+  _invalidateLeaveVerify() {
+    const st = this._leaveState()
+    st.epoch += 1
+    st.inFlight = false
+  }
+
+  /**
+   * 清掉离开确认的一切待办（在飞结果作废 + 取消补发 + 丢 dirty + 重置窗基准）。
    * 只给「整体失效」的入口用：会话切换、关功能、锁屏/休眠。
    * 普通指针离开只走 clearHoverFade —— 补发可能正是那个漏掉的离开所依赖的。
    */
   _clearLeaveFlush() {
     const st = this._leaveState()
-    st.epoch += 1
-    st.inFlight = false
+    this._invalidateLeaveVerify()
     st.dirty = false
     st.count = 0
     st.dropped = 0

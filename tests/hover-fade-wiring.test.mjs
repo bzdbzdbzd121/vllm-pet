@@ -676,6 +676,55 @@ test('跨来源竞态（反向）：external 判为矩形内之后，旧的在�
   assert.equal(isHovering(pet), true, '旧裁决不得清掉更新的 external 判定')
 })
 
+test('反馈边（确认 → external 推送）：5ms 与 16ms 风暴 1s 内均 ≤11 次确认', async () => {
+  for (const stepMs of [5, 16]) {
+    const clock = makeClock()
+    const { pet, container, calls } = clickThroughPet({ clock })
+    // 真实接线：hover:cursor:get 会走 sync() → emit(payload, true, 'sync')，即每次确认都伴随一次推送
+    pet.onVerifyLeave = () => {
+      calls.push('ok')
+      pet.setExternalCursor({ nx: 0.5, ny: 0.5 })
+      return Promise.resolve({ clickThrough: true, cursor: { nx: 0.5, ny: 0.5 } })
+    }
+    for (let t = 0; t < 1000; t += stepMs) {
+      container.dispatch('pointerleave', {})
+      clock.advance(stepMs)
+      await flush()
+    }
+    assert.ok(calls.length <= 11, `${stepMs}ms 风暴下确认次数必须 ≤11（≤1 次/100ms），实际 ${calls.length}`)
+    assert.ok(calls.length >= 9, `${stepMs}ms 风暴下不得停止确认，实际 ${calls.length}`)
+  }
+})
+
+test('跨来源仲裁只作废在飞裁决，不得重置合并窗（窗口平滑性）', async () => {
+  const clock = makeClock()
+  const { pet, container, calls } = clickThroughPet({ clock })
+  container.dispatch('pointerleave', {})
+  assert.equal(calls.length, 1)
+  pet.setExternalCursor({ nx: 0.5, ny: 0.5 }) // 推送（真实接线里紧跟确认而来）
+  clock.advance(10)
+  container.dispatch('pointerleave', {}) // 距上次发起 10ms → 必须被合并
+  assert.equal(calls.length, 1, 'external 推送不得重置窗基准（否则这条 leave 会立刻再发一次 IPC）')
+  assert.equal(pet._leaveState().dirty, true, '被合并的 leave 仍要记 dirty')
+  clock.advance(90)
+  assert.equal(calls.length, 2, '窗尾照常补发（被吞的 leave 仍有人负责）')
+})
+
+test('external-null 是结论不是待办：撤销待补发，之后不得再发确认', async () => {
+  const clock = makeClock()
+  const { pet, container, calls } = clickThroughPet({ clock })
+  container.dispatch('pointerleave', {}) // 前沿确认
+  container.dispatch('pointerleave', {}) // 合并 → dirty → 窗尾定时器
+  assert.equal(pet._leaveState().dirty, true)
+  pet.setExternalCursor(null) // 主进程明说「不在窗口内」→ 已有结论
+  assert.equal(isHovering(pet), false, 'external-null 必须立刻复位')
+  assert.equal(pet._leaveState().dirty, false, 'dirty 必须撤销（否则窗尾还会再发一次 IPC）')
+  clock.advance(500)
+  await flush()
+  assert.equal(calls.length, 1, 'external-null 已给结论，不得再补发')
+  assert.equal(clock.pending(), 0)
+})
+
 test('U9c 穿透：裁决坐标非有限值 → 复位，reason 用 -outside-invalid', async () => {
   const { pet, container } = clickThroughPet({ verdicts: [{ clickThrough: true, cursor: { nx: 'x', ny: 0 } }] })
   const lines = []
