@@ -442,7 +442,9 @@
 .pet-stage.hover-fade-enabled .pet-status-wrap {
   /* 离开即刻开始回升：**不得再加 transition-delay**。任何非零延迟都会让移出后的 160ms 里
      透明度“冻结”在淡化值上；快速反复进出时每次进入又把过渡改成淡化方向，回升永远跑不完。
-     进入方向由命中分支的 transition-delay:0ms 保证，两个方向对称（160ms + 160ms）。 */
+     进入方向由命中分支的 transition-delay:0ms 保证，两个方向对称（160ms + 160ms）。
+     代价（已接受）：拖动时窗口跟随的系统光标短暂滑出矩形，会有一次 160ms 的明暗回弹；
+     阶段 4 的 M4 真机验收这项观感。 */
   transition: opacity 160ms ease;
 }
 
@@ -454,7 +456,9 @@
 .pet-stage.hover-fade-enabled.is-hovering .pet-shadow,
 .pet-stage.hover-fade-enabled.is-hovering .pet-status-wrap {
   opacity: var(--hover-opacity, 0.4);
-  transition-delay: 0ms; /* 进入立刻开始淡化 */
+  /* 进入立刻开始淡化；同时是对常驻规则 delay 的**回退保护**：
+     即使日后有人给常驻过渡加了延迟，命中期间的 delay 仍为 0（C3 另有一层静态守护）。 */
+  transition-delay: 0ms;
 }
 .pet-settings input[type="range"] {
   width: 100%;

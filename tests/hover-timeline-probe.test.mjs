@@ -33,7 +33,7 @@ const read = (p) => fs.readFileSync(path.join(ROOT, p), 'utf8')
 
 /* ------------------------------------------------------------------
  * 合成时间线：按 CSS 过渡的语义造 opacity 曲线，用来验证判定口径。
- * 现状（HEAD）：离开方向 transition-delay 180ms + 160ms 过渡 → 340ms 才回满；
+ * 改前（≤v0.3.5）：离开方向 transition-delay 180ms + 160ms 过渡 → 340ms 才回满；
  * 阶段 1 之后：无延迟 → 160ms 回满。判定必须是「改前红、改后绿」。
  * ------------------------------------------------------------------ */
 const STEP = 16
@@ -180,7 +180,7 @@ test('E1（驻留 30ms，方案原样）：只记录不判定，但仍给出恢�
 test('E1dim：改前 340ms 判红，阶段 1 之后 160ms 判绿', () => {
   const pre = {
     scenario: 'E1dim',
-    // 现状：离开方向 180ms 延迟 + 160ms 过渡 → 约 340ms 才回满
+    // 改前（≤v0.3.5）：离开方向 180ms 延迟 + 160ms 过渡 → 约 340ms 才回满
     samples: timeline({ holdMs: 180, riseMs: 160 }),
     marks: [[0, 'pointerleave'], [1, 'exit-sent']],
     meta: { kind: 'recover', assert: true, dimOpacity: 0.4 }

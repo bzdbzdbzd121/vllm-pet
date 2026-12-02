@@ -116,7 +116,37 @@ function timesMs(value) {
   return [...String(value).matchAll(TIME_TOKEN)].map((m) => Number(m[1]) * (m[2] === 's' ? 1000 : 1))
 }
 
-/** 正的过渡延迟（transition-delay 声明，或 transition 简写里的第二个时间） */
+const TIMING_FUNCTION = /^(ease|linear|ease-in|ease-out|ease-in-out|step-start|step-end|steps\(|cubic-bezier\(|linear\()/
+const TRANSITION_KEYWORDS = new Set(['normal', 'allow-discrete'])
+
+/** 拆 transition 简写的非时间 token（属性名/时序函数/关键字） */
+function transitionPropsOf(segment) {
+  return String(segment)
+    .replace(new RegExp(TIME_TOKEN.source, 'g'), ' ')
+    .split(/\s+/)
+    .filter(Boolean)
+    .filter((t) => !TIMING_FUNCTION.test(t) && !TRANSITION_KEYWORDS.has(t))
+}
+
+/**
+ * 找“覆盖 opacity”的那一段简写，返回 { durationMs, delayMs }（delay 缺省记 0）。
+ * 逐段解析：`transition: opacity 160ms ease, color 200ms` 这种多段写法不能被当成一个整体。
+ */
+function opacityTransitionOf(value) {
+  for (const segment of splitTopLevel(String(value), ',')) {
+    const props = transitionPropsOf(segment)
+    if (!props.includes('opacity') && !props.includes('all')) continue
+    const t = timesMs(segment)
+    return { durationMs: t[0] ?? null, delayMs: t[1] ?? 0 }
+  }
+  return null
+}
+
+/**
+ * 正的过渡延迟：`transition-delay` 与 `transition` 简写里的 delay。
+ * 必须**按顶层逗号逐段**取第二个时间，否则
+ * `transition: opacity 160ms ease, color 200ms 180ms` 这种多段写法会绕过检查（只看第一个时间）。
+ */
 function positiveTransitionDelays(body) {
   const out = []
   for (const d of decls(body)) {
@@ -125,33 +155,52 @@ function positiveTransitionDelays(body) {
     const prop = d.slice(0, i)
     const value = d.slice(i + 1)
     if (prop === 'transition-delay') {
-      if (timesMs(value).some((ms) => ms > 0)) out.push(d)
+      // 可多段（逗号分隔），每段都可能是正延迟
+      if (splitTopLevel(value, ',').some((seg) => timesMs(seg).some((ms) => ms > 0))) out.push(d)
     } else if (prop === 'transition') {
-      const t = timesMs(value)
-      if (t.length >= 2 && t[1] > 0) out.push(d)
+      for (const segment of splitTopLevel(value, ',')) {
+        const t = timesMs(segment)
+        if (t.length >= 2 && t[1] > 0) {
+          out.push(d)
+          break
+        }
+      }
     }
   }
   return out
 }
 
-const C1_TRANSITION = 'transition:opacity 160ms ease'
+/** 取同名选择器的**全部**分支（不只用 find 取第一条：重复声明可以用来遮蔽先写的那条） */
+const branchesNamed = (css, name) => branchesOf(css).filter((b) => b.branch === name)
 
-/** C1：三层常驻过渡必须是单段 160ms（不带任何正延迟），否则离开方向会“冻结”在淡化值上 */
+/** C1：三层常驻过渡按 token 校验 —— 必须覆盖 opacity、duration=160ms、delay 缺省或 0 */
 function checkC1(css) {
   const bad = []
-  const branches = branchesOf(css)
   for (const target of FADE_TARGETS) {
-    const branch = branches.find((b) => b.branch === `.pet-stage.hover-fade-enabled ${target}`)
-    if (!branch) {
-      bad.push(`${target}：缺常驻过渡分支（.pet-stage.hover-fade-enabled ${target}）`)
+    const name = `.pet-stage.hover-fade-enabled ${target}`
+    const found = branchesNamed(css, name)
+    if (!found.length) {
+      bad.push(`${target}：缺常驻过渡分支（${name}）`)
       continue
     }
-    const list = declsOf(branch.rule)
-    if (!list.includes(C1_TRANSITION)) {
-      const got = list.filter((d) => d.startsWith('transition')).join(' ') || '无 transition 声明'
-      bad.push(`${target}：${got}（应为 ${C1_TRANSITION}）`)
+    // 同名分支可能写多次（后写的会生效或叠加）：每一条都要合规，不能只看第一条
+    for (const { rule } of found) {
+      const list = declsOf(rule)
+      const transitions = list.filter((d) => d.startsWith('transition:'))
+      if (!transitions.length) {
+        bad.push(`${target}：常驻分支没有 transition 声明（${rule.selector}）`)
+      }
+      for (const d of transitions) {
+        const parsed = opacityTransitionOf(d.slice(d.indexOf(':') + 1))
+        if (!parsed) {
+          bad.push(`${target}：${d} 未覆盖 opacity`)
+          continue
+        }
+        if (parsed.durationMs !== 160) bad.push(`${target}：${d} 的 duration=${parsed.durationMs}ms（应为 160ms）`)
+        if (parsed.delayMs !== 0) bad.push(`${target}：${d} 的 delay=${parsed.delayMs}ms（应为 0 或缺省）`)
+      }
+      for (const d of positiveTransitionDelays(rule.body)) bad.push(`${target}：常驻过渡带正延迟 ${d}`)
     }
-    for (const d of positiveTransitionDelays(branch.rule.body)) bad.push(`${target}：常驻过渡带正延迟 ${d}`)
   }
   return bad
 }
@@ -159,16 +208,19 @@ function checkC1(css) {
 /** C2：命中分支仍是 opacity 变量 + transition-delay:0ms，且淡化只作用三层 */
 function checkC2(css) {
   const bad = []
-  const branches = branchesOf(css)
   for (const target of FADE_TARGETS) {
-    const branch = branches.find((b) => b.branch === `.pet-stage.hover-fade-enabled.is-hovering ${target}`)
-    if (!branch) {
-      bad.push(`${target}：缺命中分支（.pet-stage.hover-fade-enabled.is-hovering ${target}）`)
+    const name = `.pet-stage.hover-fade-enabled.is-hovering ${target}`
+    const found = branchesNamed(css, name)
+    if (!found.length) {
+      bad.push(`${target}：缺命中分支（${name}）`)
       continue
     }
-    const list = declsOf(branch.rule)
-    if (!list.includes('opacity:var(--hover-opacity, 0.4)')) bad.push(`${target}：缺 opacity:var(--hover-opacity, 0.4)`)
-    if (!list.includes('transition-delay:0ms')) bad.push(`${target}：缺 transition-delay:0ms（进入必须立刻开始淡化）`)
+    // 同名分支可能写多次：每一条都得带两个声明（后写的可覆盖成错误值）
+    for (const { rule } of found) {
+      const list = declsOf(rule)
+      if (!list.includes('opacity:var(--hover-opacity, 0.4)')) bad.push(`${target}：缺 opacity:var(--hover-opacity, 0.4)（${rule.selector}）`)
+      if (!list.includes('transition-delay:0ms')) bad.push(`${target}：缺 transition-delay:0ms（进入必须立刻开始淡化；${rule.selector}）`)
+    }
   }
   for (const rule of hoverRelatedOf(rulesOf(css))) {
     for (const branch of splitTopLevel(rule.selector, ',')) {
@@ -276,6 +328,48 @@ test('反向验证：空 CSS / 缺分支也必须报错（不得因为“找不�
   }
 })
 
+test('反向验证：多段简写里的正延迟不得绕过（顶层逗号逐段取第二个时间）', () => {
+  // 改前的老盲区：timesMs 整值只取前两个时间 → 第二段 color 的 delay 被无视
+  const bad = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition: opacity 160ms ease, color 200ms 180ms;'
+  )
+  assert.notEqual(bad, CSS_SNIPPET)
+  assert.ok(checkC3(bad).some((m) => /180ms/.test(m)), 'C3 必须报出第二段的正延迟')
+  // C1 也会报：常驻过渡里出现了正延迟（不管是第几段）
+  assert.ok(checkC1(bad).some((m) => /180ms/.test(m)), 'C1 必须报出常驻过渡里的正延迟')
+
+  // transition-delay 也可以多段
+  const multiDelay = CSS_SNIPPET.replace('transition-delay: 0ms;', 'transition-delay: 0ms, 90ms;')
+  assert.ok(checkC3(multiDelay).length > 0, 'C3 必须报出 transition-delay 第二段的正值')
+})
+
+test('反向验证：同名分支后写一条来遮蔽也必须被抓住（逼历所有同名分支）', () => {
+  // 常驻过渡被后写的同名规则改慢 / 加延迟
+  const slowConst = `${CSS_SNIPPET}\n${'.pet-stage.hover-fade-enabled .pet-scale { transition: opacity 300ms ease; }'}\n`
+  const c1Slow = checkC1(slowConst)
+  assert.ok(c1Slow.some((m) => /300ms/.test(m)), `C1 必须检查所有同名分支，实际 ${JSON.stringify(c1Slow)}`)
+
+  // 命中分支被后写的同名规则去掉 transition-delay（进入就会等常驻的延迟）
+  const dropHit = `${CSS_SNIPPET}\n${'.pet-stage.hover-fade-enabled.is-hovering .pet-scale { opacity: var(--hover-opacity, 0.4); }'}\n`
+  const c2Hit = checkC2(dropHit)
+  assert.ok(c2Hit.some((m) => /transition-delay:0ms/.test(m)), `C2 必须检查所有同名分支，实际 ${JSON.stringify(c2Hit)}`)
+})
+
+test('反向验证：C1 按 token 校验（0.16s / 带 0ms 延迟都合规，只约束值不约束写法）', () => {
+  const withZeroDelay = CSS_SNIPPET.replace('transition: opacity 160ms ease;', 'transition: opacity 160ms ease 0ms;')
+  assert.deepEqual(checkC1(withZeroDelay), [], 'delay 显式写 0ms 必须合规')
+
+  const inSeconds = CSS_SNIPPET.replace('transition: opacity 160ms ease;', 'transition: opacity 0.16s ease;')
+  assert.deepEqual(checkC1(inSeconds), [], '0.16s 等价于 160ms，按 token 换算后必须合规')
+
+  const wrongDuration = CSS_SNIPPET.replace('transition: opacity 160ms ease;', 'transition: all 200ms ease;')
+  assert.ok(checkC1(wrongDuration).some((m) => /duration=200ms/.test(m)), 'duration 不是 160ms 必须报错')
+
+  const noOpacity = CSS_SNIPPET.replace('transition: opacity 160ms ease;', 'transition: transform 160ms ease;')
+  assert.ok(checkC1(noOpacity).some((m) => /未覆盖 opacity/.test(m)), '过渡没覆盖 opacity 必须报错')
+})
+
 test('淡化主体白名单：只在 .pet-scale / .pet-shadow / .pet-status-wrap 上（不得整舞台、不得设置面板）', () => {
   assert.ok(HOVER_RELATED.length >= 2, '找不到悬停淡化规则')
   const bad = []
@@ -339,7 +433,6 @@ test('状态文字经包装层参与淡化；气泡自身与设置面板都不�
   // 淡化变量只能出现在 .pet-status-wrap 上，不能直接写 .pet-status（那会和 0/1 显隐打架）
   for (const { branch, rule } of BRANCHES) {
     if (!declsOf(rule).some((d) => d.startsWith('opacity:var(--hover-opacity'))) continue
-    assert.equal(subjectOf(branch), subjectOf(branch), 'noop')
     assert.match(subjectOf(branch), /^\.(pet-scale|pet-shadow|pet-status-wrap)$/, `淡化变量用在了意外的元素上：${branch}`)
   }
   // 包装层必须存在且不接收鼠标事件（否则会挡住拖动/右键）

@@ -130,11 +130,14 @@ tests/*.test.mjs            node --test，89 个用例
    `.is-hovering` class；CSS 只负责
    `.pet-stage.hover-fade-enabled.is-hovering .pet-scale/.pet-shadow/.pet-status-wrap { opacity: var(--hover-opacity) }`
    与单段 160ms 过渡（进入与离开对称，**不得加 `transition-delay`**：任何非零延迟都会让移出后的
-   透明度“冻结”在淡化值上，快速反复进出时回升永远跑不完）。命中矩形是**懒计算 + 脏标记**（`setStatusLine/setScale/setStatusFontSize/
+   透明度“冻结”在淡化值上，快速反复进出时回升永远跑不完）。
+   命中矩形是**懒计算 + 脏标记**（`setStatusLine/setScale/setStatusFontSize/
    setState/celebrate/applySkin`，以及容器 resize（`_watchContainerResize`，ResizeObserver）与
    容器滚动（`_watchContainerScroll`，window 上的 scroll 捕获）置脏），
    不在每帧、不在定时器里重算。resize 只重算矩形（顺带按新容器重排气泡宽度）；resize 与滚动都
    **不翻转** `.is-hovering`（指针没动，状态就不翻）。
+   - **已接受的代价**：移出即刻回升意味着拖动时窗口跟随系统光标短暂滑出矩形会有一次 160ms 的
+     明暗回弹；这是去掉 180ms 宽限的取舍，阶段 4 的 M4 真机确认观感（不可接受时另立项，不恢复 delay）。
    - 状态文字有独立包装层 `.pet-status-wrap`：外层负责悬停淡化、气泡自身保留 0/1 显隐与 0.25s，
      两个 opacity 相乘 —— **不要**把淡化直接写到 `.pet-status` 上（隐藏文字时会被拉出来）。
    - `pointermove` 是主路径；`pointerover` **只吃一次**（加载/窗口重新获得焦点时指针可能已经停在
