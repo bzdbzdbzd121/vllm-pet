@@ -137,7 +137,7 @@ tests/*.test.mjs            node --test（用例数随版本变化，以 `npm te
    判定只在指针事件里发生（事件挂**容器**：桌面 `#app`、预览 `#pet-holder`），结果写成舞台的
    `.is-hovering` class；CSS 只负责
    `.pet-stage.hover-fade-enabled.is-hovering .pet-scale/.pet-shadow/.pet-status-wrap { opacity: var(--hover-opacity) }`
-   与单段 160ms 过渡（进入与离开对称，**不得加 `transition-delay`**：任何非零延迟都会让移出后的
+   与单段 160ms 过渡（**D1**，进入与离开对称，**不得加 `transition-delay`**：任何非零延迟都会让移出后的
    透明度“冻结”在淡化值上，快速反复进出时回升永远跑不完）。
    命中矩形是**懒计算 + 脏标记**（`setStatusLine/setScale/setStatusFontSize/
    setState/celebrate/applySkin`，以及容器 resize（`_watchContainerResize`，ResizeObserver）与
@@ -166,7 +166,19 @@ tests/*.test.mjs            node --test（用例数随版本变化，以 `npm te
    - **0.6 档为什么要用容器而不是舞台作事件边界**（实测）：舞台被 flex 压到 86px 宽，而气泡上限
      `round(容器宽 × 0.72)` = 104px → 文字左右各溢出舞台约 9px；矩形先并文字原盒再裁剪到容器，
      所以文字边缘仍可触发。探针里本体点用 `getScreenCTM()` 换算正是因为这段压缩+留边。
-
+   - **残余风险（v0.3.6，按影响排序）**：
+     ① 穿透会话没有任何**时间上限兜底**：渲染层的 D4 复核在穿透会话里被禁用，即便不禁用，它读的也是
+     同一个 `getCursorScreenPoint()` API —— 读数冻结时拿不到真值，清与不清都不可信。
+     唯一防线是平台门槛 2A 第 3 项（穿透模式下读数不冻结），未过即把该平台从白名单移除。
+     ② 拖动时窗口跟随系统光标短暂滑出矩形会有一次 160ms 明暗回弹：这是去掉 180ms 宽限的**已接受代价**
+     （M4 实机确认观感；不可接受时另立项，不恢复 delay）。
+     ③ 动画位移预算：celebrate 的 −26px 超出 12×缩放的外扩预算，静止在矩形边界上遇到庆祝仍可能有一次过渡
+     （属宠物真的移开，可接受）。
+     ④ 多显示器/DPI：归一化坐标（0..1）避开了 DIP 与 CSS px 的换算，但跨屏拖动时 `nx/ny` 与矩形是否自洽
+     仍需 M8 实机取证。
+   - **验收与取证**：改前基线（`git worktree` + 探针取 E1dim/E2 红）、穿透会话日志形态、§1.3 四问定性、
+     M1–M9 人工清单统一记在 [`docs/hover-fade-acceptance.md`](docs/hover-fade-acceptance.md)（结论列目前全是
+     「待实机」——本仓 CI 无 GUI，不填造数据）。
 10. **穿透下的悬停：平台分级 + 存活证明，不要「所有平台统一轮询」**：
    窗口一旦 `setIgnoreMouseEvents(true)`，很多平台就收不到鼠标事件；更麻烦的是「主进程读到的光标位置」
    本身可能冻结（读数不变既可能是光标停着，也可能是 API 卡住）。
@@ -238,7 +250,7 @@ tests/*.test.mjs            node --test（用例数随版本变化，以 `npm te
    - **事件饥饿单发复核（D4，仅指针模式）**：给锁存一条不依赖离开事件的收敛通道（I1 的兜底）。
      **触发条件 = 事件饥饿「400ms 无任何指针证据」或 命中矩形变更（`markHoverRectDirty()`：
      resize / 滚动 / 状态文字变化 / 换肤 / 缩放）** —— 两条都**由真实事件驱动**，不构成轮询。
-     每次悬停最多问 2 次（`HOVER_RECHECK_MAX`）；被新证据/清理作废的回包会**退还预算**
+     每次悬停最多**采纳** 2 次（`HOVER_RECHECK_MAX`）；被新证据/清理作废的回包会**退还预算**
      （仅当本轮悬停还没有被采纳的答复时退；重新武装仍要等新的证据或又一个 400ms，不会退化成轮询）。
      红线：**只清不亮**（读到矩形内返回 false、不动锁存）、`readable:false` / 抛错 / reject 一律不动状态、
      穿透会话**一次都不问**（`_renewHoverRecheck` + `_runHoverRecheck` 双门控，避免两套机制叠加）。
@@ -253,19 +265,6 @@ tests/*.test.mjs            node --test（用例数随版本变化，以 `npm te
      ```bash
      VLLM_PET_DEBUG_HOVER=1 npm start     # 开发；打包版用同名环境变量启动
      ```
-   - **残余风险（v0.3.6，按影响排序）**：
-     ① 穿透会话没有任何**时间上限兜底**：渲染层的 D4 复核在穿透会话里被禁用，即便不禁用，它读的也是
-     同一个 `getCursorScreenPoint()` API —— 读数冻结时拿不到真值，清与不清都不可信。
-     唯一防线是平台门槛 2A 第 3 项（穿透模式下读数不冻结），未过即把该平台从白名单移除。
-     ② 拖动时窗口跟随系统光标短暂滑出矩形会有一次 160ms 明暗回弹：这是去掉 180ms 宽限的**已接受代价**
-     （M4 实机确认观感；不可接受时另立项，不恢复 delay）。
-     ③ 动画位移预算：celebrate 的 −26px 超出 12×缩放的外扩预算，静止在矩形边界上遇到庆祝仍可能有一次过渡
-     （属宠物真的移开，可接受）。
-     ④ 多显示器/DPI：归一化坐标（0..1）避开了 DIP 与 CSS px 的换算，但跨屏拖动时 `nx/ny` 与矩形是否自洽
-     仍需 M8 实机取证。
-   - **验收与取证**：改前基线（`git worktree` + 探针取 E1dim/E2 红）、穿透会话日志形态、§1.3 四问定性、
-     M1–M9 人工清单统一记在 [`docs/hover-fade-acceptance.md`](docs/hover-fade-acceptance.md)（结论列目前全是
-     「待实机」——本仓 CI 无 GUI，不填造数据）。
    **平台宣称的门槛（2A，实机三项，缺一不可；未过即把该平台从白名单移除）**：
    1. `clickThrough=true` 时点击宠物区域 → 事件落到**下层窗口**（穿透有效）。
    2. `clickThrough=true` 时鼠标移过宠物 → 渲染层收到 `pointermove`/`pointerleave`（转发有效）。

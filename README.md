@@ -391,7 +391,8 @@ Windows 更新链路（助手消窗、安装回执、降级路径、静默升级
 - 新增时间线探针与 `VLLM_PET_DEBUG_HOVER=1` 诊断字段。
 
 **真实时间线与 M1–M9 人工验收仍待实机**，步骤见 [`docs/hover-fade-acceptance.md`](docs/hover-fade-acceptance.md)。
-完整变更、测试与残余风险见 [`CHANGELOG.md`](CHANGELOG.md)。
+完整变更与测试见 [`CHANGELOG.md`](CHANGELOG.md)；**残余风险**（穿透+读数冻结仍无上限、拖动 160ms 回弹、
+位移预算、多显示器待取证）见 [`DEVELOPMENT.md`](DEVELOPMENT.md) 的「关键设计决策」第 9 条。
 
 ## 项目结构
 
