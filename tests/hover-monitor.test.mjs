@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createHoverMonitor, shouldRunHoverMonitor } from '../src/main/hover-monitor.js'
+import { createHoverMonitor, sampleCursorOnce, shouldRunHoverMonitor } from '../src/main/hover-monitor.js'
 
 /* ------------------------------------------------------------------
  * 穿透模式监控器：纯逻辑、依赖全注入（光标/窗口框/发送/时钟/定时器）。
@@ -595,4 +595,53 @@ test('main.js 不得改动点击穿透语义（不碰 setIgnoreMouseEvents 的�
   const calls = [...src.matchAll(/setIgnoreMouseEvents\(([^)]*)\)/g)].map((m) => m[1].trim())
   assert.ok(calls.length >= 2, '既有两处调用（启动 + 配置变更）应保留')
   for (const arg of calls) assert.match(arg, /\{ forward: true \}$/, `穿透调用形态不得改变：${arg}`)
+})
+
+/* ------------------------------------------------------------------
+ * 阶段 3（D4）：peek 的纯采样（hover:cursor:peek）
+ * 只回答「此刻光标在哪」，不碰会话/权威/推送 —— 与 sync() 的根本区别。
+ * ------------------------------------------------------------------ */
+
+test('peek 纯采样：窗口内 → 归一化坐标；窗口外 → cursor=null；都 mark readable', () => {
+  const inside = sampleCursorOnce({
+    getCursor: () => ({ x: BOUNDS.x + 120, y: BOUNDS.y + 140 }),
+    getBounds: () => BOUNDS
+  })
+  assert.equal(inside.readable, true)
+  assert.deepEqual(inside.cursor, { nx: 0.5, ny: 0.5 })
+
+  // 边界点算窗口内（闭区间，与 hover-monitor 的 guard 口径一致）
+  const edge = sampleCursorOnce({ getCursor: () => ({ x: BOUNDS.x + BOUNDS.width, y: BOUNDS.y }), getBounds: () => BOUNDS })
+  assert.equal(edge.readable, true)
+  assert.deepEqual(edge.cursor, { nx: 1, ny: 0 })
+
+  const outside = sampleCursorOnce({ getCursor: () => ({ x: BOUNDS.x - 1, y: BOUNDS.y + 10 }), getBounds: () => BOUNDS })
+  assert.equal(outside.readable, true, '读数是可用的（只是不在窗口内）')
+  assert.equal(outside.cursor, null, '窗口外必须给 null，让渲染层按「明确的离开」处理')
+})
+
+test('peek 纯采样：读数不可用一律 readable=false（调用方据此不动状态）', () => {
+  const badCursor = sampleCursorOnce({ getCursor: () => ({ x: NaN, y: 0 }), getBounds: () => BOUNDS })
+  assert.deepEqual(badCursor, { readable: false, cursor: null })
+
+  const badBounds = sampleCursorOnce({ getCursor: () => ({ x: 1, y: 2 }), getBounds: () => ({ x: 0, y: 0, width: 0, height: 280 }) })
+  assert.deepEqual(badBounds, { readable: false, cursor: null }, '窗口框无效（宽 0）不得当成「窗口外」')
+
+  const throws = sampleCursorOnce({ getCursor: () => { throw new Error('boom') }, getBounds: () => BOUNDS })
+  assert.deepEqual(throws, { readable: false, cursor: null }, '抛错必须 fail-safe')
+
+  const missing = sampleCursorOnce({})
+  assert.deepEqual(missing, { readable: false, cursor: null }, '缺依赖不得抛到调用方')
+})
+
+test('peek 纯采样无副作用：不调用任何会话/推送钩子（与 sync 的区别）', () => {
+  let cursorCalls = 0
+  let boundsCalls = 0
+  const res = sampleCursorOnce({
+    getCursor: () => { cursorCalls += 1; return { x: BOUNDS.x + 10, y: BOUNDS.y + 10 } },
+    getBounds: () => { boundsCalls += 1; return BOUNDS }
+  })
+  assert.equal(res.readable, true)
+  assert.equal(cursorCalls, 1, '只读一次光标')
+  assert.equal(boundsCalls, 1, '只读一次窗口框')
 })

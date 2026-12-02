@@ -22,6 +22,10 @@ const LEAVE_VERIFY_COALESCE_MS = 100
  */
 const LEAVE_VERIFY_MAX_RETRIES = 5
 
+/** 阶段 3（D4）：事件饥饿复核的阈值与上限 */
+const HOVER_RECHECK_MS = 400 // 淡化中且这么久没有指针证据 → 问一次物理光标
+const HOVER_RECHECK_MAX = 2 // 每次悬停最多问 2 次（读到决定性答复即停，不退化成轮询）
+
 /* ---------------- 阶段 0 取证用的日志格式化（只在 VLLM_PET_DEBUG_HOVER=1 时被调用） ---------------- */
 /** 事件时间戳（DOMHighResTimeStamp）→ 一位小数的毫秒文本；缺失/非法给 '-' */
 const fmtTs = (ts) => (Number.isFinite(Number(ts)) ? Number(ts).toFixed(1) : '-')
@@ -81,6 +85,11 @@ export class PetView {
     this.onSystemEvent = null // 由入口注入：事件源存活证明（每个会话只上报一次）
     // 穿透会话里 pointerleave 不可靠（窗口忽略鼠标事件时命中测试会抖动），改为向主进程确认
     this.onVerifyLeave = null // 由入口注入：() => Promise<{clickThrough, cursor}>
+    // 阶段 3：单发复核（只清不亮）。onPeekHoverCursor 由入口注入，返回 { readable, cursor } 的 Promise
+    this.onPeekHoverCursor = null
+    this._recheckTimer = 0
+    this._recheckUsed = 0
+    this._recheckEpoch = 0 // 在飞复核的代次：任何新证据/清理都会 ++，迟到的回包据此作废
     this.onDebug = null // 由入口注入：诊断日志通道（VLLM_PET_DEBUG_HOVER=1 才有）
     this._debugHover = false
     this._leaveSeq = 0
@@ -393,6 +402,7 @@ export class PetView {
     this._clickThroughHover = next
     this._leaveSeq += 1 // 会话切换后，旧的「离开确认」结果作废
     this._clearLeaveFlush() // 在飞结果作废 + 取消补发 + 丢 dirty（单一清理出口）
+    this._clearHoverRecheck() // 阶段 3：会话切换后不得再发起复核（避免两套机制叠加）
     this._dbg(`mode: clickThroughHover=${next} seq=${this._leaveSeq}`)
     if (next) {
       this._systemEventReported = false // 新会话：事件源可以再上报一次存活证明
@@ -449,6 +459,8 @@ export class PetView {
     this._noteSystemEvent(e)
     const over = !onPanel && containsPoint(rect, e?.clientX, e?.clientY)
     this._setHovering(over, 'pointer')
+    // 阶段 3：任何指针证据都给复核续期（状态没变也要续，否则会被误判成「事件饥饿」）
+    this._renewHoverRecheck()
     // 阶段 0 取证字段：事件时间戳 + 矩形四边 + 代次（惰性构造，关闭诊断时零开销）。
     // seq 取本次事件处理**之后**的代次：现场要用它判断「这条 move 是否已把在飞确认作废」。
     this._dbgLazy(() => `pointer: (${e?.clientX},${e?.clientY}) onPanel=${onPanel} → over=${over}`
@@ -479,6 +491,13 @@ export class PetView {
     this._hovering = next
     this.stage.classList.toggle('is-hovering', next)
     this._dbgLazy(() => `latch: hovering=${next}${why ? ` by=${why}` : ''} seq=${this._leaveSeq}`)
+    if (next) {
+      // 新的一轮悬停：复核次数清零并武装计时（之后的指针证据会继续续期）
+      this._recheckUsed = 0
+      this._renewHoverRecheck()
+    } else {
+      this._clearHoverRecheck()
+    }
   }
 
   /** 清除悬停锁存（失焦/锁屏/页面隐藏/关闭开关/确认离开时调用） */
@@ -488,6 +507,7 @@ export class PetView {
       this._dbgLazy(() => `clear${reason ? ` reason=${reason}` : ''} seq=${this._leaveSeq} rect=${fmtRect(this._hoverRect)}${this._clearStack()}`)
     }
     this._setHovering(false, reason ? `clear:${reason}` : 'clear')
+    this._clearHoverRecheck()
   }
 
   /** 诊断用：清状态的调用栈（只有 VLLM_PET_DEBUG_HOVER=1 时采集） */
@@ -723,6 +743,82 @@ export class PetView {
     }
     // 明确仍在矩形内 → 保持（幂等；不改代次，避免把后续裁决作废）
     this._setHovering(true, 'verify')
+  }
+
+  /**
+   * 阶段 3（D4）：事件饥饿单发复核。
+   * 目的：给锁存一条**不依赖离开事件**的收敛通道 —— 指针模式下离开信号丢了也能有界收敛
+   * （≤400ms + 一次 IPC），而不是无上限挂住。
+   *
+   * 三条红线（对应方案 I3 / B6）：
+   * - **只清不亮**：读到「矩形内」什么都不做（绝不把淡化点亮，不复活 v0.3.2「手停住自己变亮」）；
+   * - **读不到就不动**：`readable:false` / 抛错 → 保持原状（fail-safe）；
+   * - **穿透会话一次都不问**：那条路已有离开确认 + 主进程兜底，两套机制叠加只会互相打架。
+   *
+   * 说明：方案的续期点还列了 `setExternalCursor`，但那个入口只在穿透会话里生效，
+   * 而穿透会话的复核是被禁用的 → 该续期点是死代码，这里不加（改动见报告）。
+   */
+  _renewHoverRecheck() {
+    this._clearHoverRecheck()
+    if (!this._hovering || this._clickThroughHover) return
+    if (typeof this.onPeekHoverCursor !== 'function') return
+    this._recheckTimer = this._setTimeout(() => {
+      this._recheckTimer = 0
+      this._runHoverRecheck()
+    }, HOVER_RECHECK_MS)
+  }
+
+  /** 清掉复核定时器并让在飞回包作废（新证据到达 / 状态清除 / 会话切换都走这里） */
+  _clearHoverRecheck() {
+    this._recheckEpoch += 1
+    if (this._recheckTimer) {
+      this._clearTimeout(this._recheckTimer)
+      this._recheckTimer = 0
+    }
+  }
+
+  _runHoverRecheck() {
+    if (!this._hovering || this._clickThroughHover) return
+    if (this._recheckUsed >= HOVER_RECHECK_MAX) return
+    this._recheckUsed += 1
+    const epoch = this._recheckEpoch
+    let pending
+    try {
+      pending = this.onPeekHoverCursor?.()
+    } catch {
+      return // 问不到就当没问过（fail-safe）
+    }
+    Promise.resolve(pending).then(
+      (res) => {
+        if (epoch !== this._recheckEpoch) return // 期间有新证据/清理：这条回包作废
+        if (!this._hovering || this._clickThroughHover) return
+        if (!res || res.readable !== true) return // 读数不可用 → 不动状态
+        this._dbgLazy(() => `recheck: ${res.cursor ? `nx=${Number(res.cursor.nx).toFixed(3)} ny=${Number(res.cursor.ny).toFixed(3)}` : 'null（窗外/未知）'}（第 ${this._recheckUsed} 次）`)
+        this.applyCursorVerdictOutsideOnly(res.cursor)
+      },
+      () => { /* 失败当没问过 */ }
+    )
+  }
+
+  /**
+   * **只清不亮**的裁决：cursor=null（窗外）或落在命中矩形外 → 清；落在矩形内 → 返回 false 不动。
+   * 不写锁存为 true —— 这就是与 `_applyLeaveVerdict` 的唯一区别（后者在矩形内会保持/点亮）。
+   * @returns {boolean} 是否清掉了状态
+   */
+  applyCursorVerdictOutsideOnly(cursor) {
+    if (!cursor) {
+      this.clearHoverFade('recheck-outside')
+      return true
+    }
+    const nx = Number(cursor.nx)
+    const ny = Number(cursor.ny)
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return false // 非法坐标：不动（fail-safe）
+    const box = this.container?.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 }
+    const x = box.left + nx * box.width
+    const y = box.top + ny * box.height
+    if (containsPoint(this.getHoverRect(), x, y)) return false
+    this.clearHoverFade('recheck-outside-rect')
+    return true
   }
 
   /** 离开确认的合并窗状态：**单例可变对象**（不重新赋值，避免在飞回调持有旧对象造成双补发） */

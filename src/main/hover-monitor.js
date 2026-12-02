@@ -88,6 +88,32 @@ const isBox = (b) => !!b && Number.isFinite(b.x) && Number.isFinite(b.y) && Numb
  * @param {(reason: 'degraded') => void} [opts.onDegrade] 监控自行降级时通知宿主（渲染层回到指针模式）
  * @param {(msg: string) => void} [opts.debug] 诊断日志（VLLM_PET_DEBUG_HOVER=1 时由 main.js 注入；默认 null）
  */
+/**
+ * 阶段 3（D4）：peek 的**纯采样**。
+ * 只回答「此刻光标在哪」：不碰会话、不置权威、不推送、不重启轮询 —— 与 `sync()` 的区别就在这里，
+ * `sync()` 末尾会 `emit(payload, true, 'sync')` 强制推一次（查询带副作用），
+ * 复核通道必须没有副作用，否则会凭空制造一条「过期样本」。
+ *
+ * @param {{ getCursor: () => any, getBounds: () => any }} deps
+ * @returns {{ readable: boolean, cursor: { nx: number, ny: number } | null }}
+ *   readable=false：读数不可用（抛错/非法/窗口框无效）→ 调用方必须**不动**状态（fail-safe）；
+ *   cursor=null：明确读到「不在窗口内」→ 调用方按「离开」处理；
+ *   cursor={nx,ny}：窗口内的归一化坐标（0..1，与 DIP/页面缩放无关）。
+ */
+export function sampleCursorOnce({ getCursor, getBounds } = {}) {
+  try {
+    const cursor = getCursor()
+    const bounds = getBounds()
+    if (!isPoint(cursor) || !isBox(bounds)) return { readable: false, cursor: null }
+    const nx = (cursor.x - bounds.x) / bounds.width
+    const ny = (cursor.y - bounds.y) / bounds.height
+    const inside = nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1
+    return { readable: true, cursor: inside ? { nx, ny } : null }
+  } catch {
+    return { readable: false, cursor: null }
+  }
+}
+
 export function createHoverMonitor({
   getCursor,
   getBounds,

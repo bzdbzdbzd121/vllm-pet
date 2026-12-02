@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('vllmPet', {
     return () => ipcRenderer.removeListener('hover:cursor', listener)
   },
   getHoverState: () => ipcRenderer.invoke('hover:cursor:get'),
+  // 阶段 3：单发复核用的纯采样（不触发主进程 sync/推送）
+  peekHoverCursor: () => ipcRenderer.invoke('hover:cursor:peek'),
   // 诊断（VLLM_PET_DEBUG_HOVER=1）：渲染层把状态源/锁存/清状态栈发到主进程统一打印
   debugHoverEnabled: process.env.VLLM_PET_DEBUG_HOVER === '1',
   debugHover: (msg) => ipcRenderer.send('hover:debug', String(msg)),

@@ -26,7 +26,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { ConfigStore } from './config-store.js'
-import { createHoverMonitor, shouldRunHoverMonitor } from './hover-monitor.js'
+import { createHoverMonitor, sampleCursorOnce, shouldRunHoverMonitor } from './hover-monitor.js'
 import { resolveProbeMode, runHoverTimelineProbe } from './hover-timeline-probe.js'
 import { PollerService } from './poller-service.js'
 import { UpdateService } from './updater.js'
@@ -597,6 +597,12 @@ function registerIpc() {
       running: !!state.running
     }
   })
+  // 阶段 3：事件饥饿单发复核的**纯采样**通道（与上面的握手并列，但**不调 sync()**）。
+  // 只回答「此刻光标在哪」：不带会话/权威/推送副作用，读了不会改变任何主进程状态。
+  ipcMain.handle('hover:cursor:peek', () => sampleCursorOnce({
+    getCursor: () => screen.getCursorScreenPoint(),
+    getBounds: () => (win && !win.isDestroyed() ? win.getContentBounds() : null)
+  }))
   // 渲染层收到「带坐标的转发指针事件」时上报一次 → 事件源取得权威、主进程停轮询
   ipcMain.on('hover:event', () => hoverMonitor?.reportEvent({ hasCoords: true }))
   // 渲染层诊断（VLLM_PET_DEBUG_HOVER=1）：状态源/锁存/清状态调用栈统一在终端打印

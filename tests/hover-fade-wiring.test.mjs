@@ -953,6 +953,197 @@ test('阶段 0 诊断字段：时间戳 / 矩形四边 / 代次 / 合并窗 coun
   doc.hidden = false
 })
 
+/* ------------------------------------------------------------------
+ * 阶段 3（D4）：事件饥饿单发复核（hover:cursor:peek）
+ * 只覆盖指针模式：淡化中 + 400ms 无指针事件时问一次物理光标，**只清不亮**。
+ * ------------------------------------------------------------------ */
+
+/** 指针模式、已淡化（已武装复核）的 PetView；peek 桩默认返回「窗外」 */
+function dimmedPet({ clock = null, boxes = BOXES, peek = null } = {}) {
+  const loaded = loadPet({ boxes, clock })
+  const asks = []
+  loaded.pet.onPeekHoverCursor = () => {
+    asks.push(1)
+    return peek ? peek() : Promise.resolve({ readable: true, cursor: null })
+  }
+  loaded.container.dispatch('pointermove', pointer(120, 114)) // 进入淡化 → 武装复核
+  return { ...loaded, asks }
+}
+
+const INSIDE = { readable: true, cursor: { nx: 0.5, ny: 0.5 } } // 120,140 → 矩形内
+
+test('U13 复核：淡化中且 399ms 无事件 → 一次都不问', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock })
+  clock.advance(399)
+  await flush()
+  assert.equal(asks.length, 0, `399ms 内不得发复核，实际 ${asks.length}`)
+  assert.equal(isHovering(pet), true)
+})
+
+test('U14 复核只清不亮：回包在矩形内 → 不清；之后无新事件到 1200ms 仍只问 1 次', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock, peek: () => Promise.resolve(INSIDE) })
+  clock.advance(400)
+  await flush()
+  assert.equal(asks.length, 1, '400ms 无事件必须问一次')
+  assert.equal(isHovering(pet), true, '读到矩形内不得清（手停在宠物上必须保持淡化）')
+  clock.advance(1200)
+  await flush()
+  assert.equal(asks.length, 1, '读到决定性答复即停（不得退化成轮询）')
+  assert.equal(clock.pending(), 0, '不得留定时器')
+})
+
+test('U15 复核：回包「窗外」→ 清 1 次，reason=recheck-outside', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock, peek: () => Promise.resolve({ readable: true, cursor: null }) })
+  const lines = []
+  pet.onDebug = (m) => lines.push(m)
+  pet.setDebugHover(true)
+  clock.advance(400)
+  await flush()
+  assert.equal(asks.length, 1)
+  assert.equal(isHovering(pet), false, '窗外必须收敛')
+  assert.ok(lines.some((l) => /clear reason=recheck-outside/.test(l)), `reason 必须是 recheck-outside，实际 ${lines.filter((l) => l.startsWith('clear')).join(' | ')}`)
+})
+
+test('U16 复核 fail-safe：回包 readable=false → 不清（读数不可用不得动状态）', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock, peek: () => Promise.resolve({ readable: false, cursor: null }) })
+  clock.advance(400)
+  await flush()
+  assert.equal(asks.length, 1)
+  assert.equal(isHovering(pet), true, 'readable=false 必须保持原状')
+})
+
+test('U17 复核：回包「窗内但矩形外」→ 清 1 次，reason=recheck-outside-rect', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock, peek: () => Promise.resolve({ readable: true, cursor: { nx: 0.02, ny: 0.4 } }) })
+  const lines = []
+  pet.onDebug = (m) => lines.push(m)
+  pet.setDebugHover(true)
+  clock.advance(400)
+  await flush()
+  assert.equal(asks.length, 1)
+  assert.equal(isHovering(pet), false, '窗内矩形外必须清')
+  assert.ok(lines.some((l) => /clear reason=recheck-outside-rect/.test(l)), `reason 必须是 recheck-outside-rect，实际 ${lines.filter((l) => l.startsWith('clear')).join(' | ')}`)
+})
+
+test('U18 复核不触发：穿透会话 / 未淡化 / 已清 → 一次都不问', async () => {
+  // 穿透会话
+  const clockA = makeClock()
+  const a = dimmedPet({ clock: clockA })
+  a.pet.setClickThroughHover(true)
+  // 穿透会话里仍会收到转发指针事件：它们也不得把复核武装起来（否则两套机制叠加）
+  a.container.dispatch('pointermove', pointer(120, 114))
+  clockA.advance(2000)
+  await flush()
+  assert.equal(a.asks.length, 0, '穿透会话不得发复核（避免两套机制叠加）')
+  assert.equal(clockA.pending(), 0, '切会话必须取消定时器')
+
+  // 未淡化
+  const clockB = makeClock()
+  const b = loadPet({ boxes: BOXES, clock: clockB })
+  b.pet.onPeekHoverCursor = () => { b.asks?.push?.(1); return Promise.resolve(null) }
+  const asksB = []
+  b.pet.onPeekHoverCursor = () => { asksB.push(1); return Promise.resolve(null) }
+  clockB.advance(1000)
+  await flush()
+  assert.equal(asksB.length, 0, '没淡化不得问')
+
+  // 已清
+  const clockC = makeClock()
+  const c = dimmedPet({ clock: clockC })
+  c.pet.clearHoverFade('test')
+  clockC.advance(2000)
+  await flush()
+  assert.equal(c.asks.length, 0, '已清状态后不得再问')
+  assert.equal(clockC.pending(), 0)
+})
+
+test('复核单发：指针事件续期，只在停手 400ms 后问一次', async () => {
+  const clock = makeClock()
+  const { asks, container } = dimmedPet({ clock, peek: () => Promise.resolve(INSIDE) })
+  for (let i = 0; i < 4; i += 1) {
+    clock.advance(100)
+    container.dispatch('pointermove', pointer(120, 114))
+  }
+  clock.advance(399)
+  await flush()
+  assert.equal(asks.length, 0, '有指针事件就续期，不得发复核')
+  clock.advance(1)
+  await flush()
+  assert.equal(asks.length, 1, '停手满 400ms 才问一次')
+})
+
+test('复核在飞作废：回包前又有指针事件 → 迟到的「窗外」不得清掉', async () => {
+  const clock = makeClock()
+  const { pet, asks, container } = dimmedPet({ clock })
+  let release
+  pet.onPeekHoverCursor = () => { asks.push(1); return new Promise((r) => { release = r }) }
+  clock.advance(400) // 发起复核（在飞）
+  assert.equal(asks.length, 1)
+  container.dispatch('pointermove', pointer(120, 114)) // 新证据：续期并作废在飞结果
+  release({ readable: true, cursor: null })
+  await flush()
+  assert.equal(isHovering(pet), true, '迟到的复核结果必须作废')
+})
+
+test('复核只清不亮：在飞复核回包「矩形内」不得点亮已清掉的状态', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock })
+  let release
+  pet.onPeekHoverCursor = () => { asks.push(1); return new Promise((r) => { release = r }) }
+  clock.advance(400)
+  assert.equal(asks.length, 1)
+  pet.clearHoverFade('test-inflight')
+  release(INSIDE) // 迟到的「矩形内」
+  await flush()
+  assert.equal(isHovering(pet), false, '复核只能清，不能点亮')
+})
+
+test('复核上限：每次悬停最多问 2 次（不得退化成轮询）', async () => {
+  const clock = makeClock()
+  const { asks, container } = dimmedPet({ clock, peek: () => Promise.resolve(INSIDE) })
+  for (let i = 0; i < 5; i += 1) {
+    clock.advance(400)
+    await flush()
+    container.dispatch('pointermove', pointer(120, 114)) // 续期
+  }
+  assert.equal(asks.length, 2, `每次悬停最多问 2 次，实际 ${asks.length}`)
+})
+
+test('复核清理：关功能 / power-pause 后推进时钟 → 零复核、零残留定时器', async () => {
+  for (const [label, stop] of [
+    ['setHoverFade(false)', (pet) => pet.setHoverFade({ enabled: false })],
+    ['power-pause', (pet) => pet.clearHoverState('power-pause')]
+  ]) {
+    const clock = makeClock()
+    const { pet, asks } = dimmedPet({ clock })
+    stop(pet)
+    clock.advance(2000)
+    await flush()
+    assert.equal(asks.length, 0, `${label} 后不得发复核`)
+    assert.equal(clock.pending(), 0, `${label} 后不得残留定时器`)
+  }
+})
+
+test('阶段 3 接线：main 注册 hover:cursor:peek（纯采样，不调 sync）/ preload / pet-main', () => {
+  const main = read('src/main/main.js')
+  assert.match(main, /ipcMain\.handle\('hover:cursor:peek'/, '主进程必须提供 peek 通道')
+  const peekAt = main.indexOf("ipcMain.handle('hover:cursor:peek'")
+  const peekChunk = main.slice(peekAt, peekAt + 400) // 处理函数就在声明后紧随的一段里
+  assert.doesNotMatch(peekChunk, /hoverMonitor\.sync\(/, 'peek 必须是纯采样，不得顺带 sync()（会强制推送）')
+  assert.match(peekChunk, /sampleCursorOnce\(/, 'peek 必须走可单测的纯采样函数')
+
+  const preload = read('src/main/preload.cjs')
+  assert.match(preload, /peekHoverCursor: \(\) => ipcRenderer\.invoke\('hover:cursor:peek'\)/, 'preload 必须暴露 peekHoverCursor')
+
+  const petMain = read('src/renderer/pet-main.js')
+  assert.match(petMain, /pet\.onPeekHoverCursor = /, 'pet-main 必须接线 onPeekHoverCursor')
+  assert.match(petMain, /bridge\?\.peekHoverCursor\?\.\(\)/, 'pet-main 必须调用 bridge.peekHoverCursor')
+})
+
 test('穿透会话：退出后重新武装 pointerover（指针静止也能恢复判定）', () => {
   const { pet, container } = loadPet({ boxes: BOXES })
   // 先把一次性的 pointerover 吃掉（模拟「加载时已经用过一次」）
