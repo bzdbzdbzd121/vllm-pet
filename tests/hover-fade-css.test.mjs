@@ -110,52 +110,123 @@ function hoverRelatedOf(rules) {
   })
 }
 
-const TIME_TOKEN = /(-?(?:\d+\.?\d*|\.\d+))(ms|s)\b/g
+const TIME_TOKEN = /(-?(?:\d+\.?\d*|\.\d+))(ms|s)\b/gi // 单位大小写不敏感（CSS 规范）
 /** 值里的时间 token → 毫秒（按出现顺序；transition 简写里第 1 个是 duration，第 2 个是 delay） */
 function timesMs(value) {
-  return [...String(value).matchAll(TIME_TOKEN)].map((m) => Number(m[1]) * (m[2] === 's' ? 1000 : 1))
+  return [...String(value).matchAll(TIME_TOKEN)].map((m) => Math.round(Number(m[1]) * (m[2].toLowerCase() === 's' ? 1000 : 1)))
 }
 
-const TIMING_FUNCTION = /^(ease|linear|ease-in|ease-out|ease-in-out|step-start|step-end|steps\(|cubic-bezier\(|linear\()/
+const TIMING_FUNCTION = /^(ease|linear|ease-in|ease-out|ease-in-out|step-start|step-end|steps\(|cubic-bezier\(|linear\()/i
 const TRANSITION_KEYWORDS = new Set(['normal', 'allow-discrete'])
 
-/** 拆 transition 简写的非时间 token（属性名/时序函数/关键字） */
+/** 拆 transition 简写的非时间 token（属性名/时序函数/关键字），属性名统一小写 */
 function transitionPropsOf(segment) {
   return String(segment)
-    .replace(new RegExp(TIME_TOKEN.source, 'g'), ' ')
+    .replace(new RegExp(TIME_TOKEN.source, 'gi'), ' ')
     .split(/\s+/)
     .filter(Boolean)
-    .filter((t) => !TIMING_FUNCTION.test(t) && !TRANSITION_KEYWORDS.has(t))
+    .filter((t) => !TIMING_FUNCTION.test(t) && !TRANSITION_KEYWORDS.has(t.toLowerCase()))
+    .map((t) => t.toLowerCase())
 }
 
 /**
- * 找“覆盖 opacity”的那一段简写，返回 { durationMs, delayMs }（delay 缺省记 0）。
- * 逐段解析：`transition: opacity 160ms ease, color 200ms` 这种多段写法不能被当成一个整体。
+ * 计算一个声明块里**对 opacity 生效**的过渡段（简化版 CSS 过渡级联）。
+ *
+ * 必须按规范处理这三件事，否则检查器会假绿：
+ *   1. 简写内多段：`transition: opacity 160ms, opacity 300ms` —— 同属性出现多次是**最后一个生效**；
+ *      这里把**所有**覆盖 opacity 的段都收进 covering，由调用方按「任一段不合规即报错」的严口径判定；
+ *   2. 长写覆盖：`transition: opacity 160ms; transition-duration: 300ms` —— 后写的长写生效；
+ *      反之简写在后会**重置**三个长写；
+ *   3. 单位大小写：`160MS` / `0.16S` 与 `160ms` 等价。
+ *
+ * @returns {{ declared: boolean, covering: Array<{ durationMs: number|null, delayMs: number, label: string }> }}
+ *   declared=false 表示这个声明块完全没写过渡；covering 为空表示写了但没覆盖 opacity。
  */
-function opacityTransitionOf(value) {
-  for (const segment of splitTopLevel(String(value), ',')) {
-    const props = transitionPropsOf(segment)
-    if (!props.includes('opacity') && !props.includes('all')) continue
-    const t = timesMs(segment)
-    return { durationMs: t[0] ?? null, delayMs: t[1] ?? 0 }
+function opacityTransitions(body) {
+  let declared = false
+  /** @type {null | Array<{ props: string[], durationMs: number|null, delayMs: number|null }>} */
+  let shorthand = null
+  let longhandProps = null
+  let longhandDurations = null
+  let longhandDelays = null
+  let shorthandLabel = ''
+
+  for (const d of decls(body)) {
+    const i = d.indexOf(':')
+    if (i < 0) continue
+    const prop = d.slice(0, i).toLowerCase()
+    const value = d.slice(i + 1)
+    if (prop === 'transition') {
+      declared = true
+      // 简写重置三个长写（CSS 级联语义）
+      longhandProps = null
+      longhandDurations = null
+      longhandDelays = null
+      shorthandLabel = `transition:${value.toLowerCase()}`
+      shorthand = splitTopLevel(value, ',').map((segment) => {
+        const t = timesMs(segment)
+        return {
+          props: transitionPropsOf(segment),
+          durationMs: t[0] ?? 0, // 缺 duration → 0s（规范默认值），会被 160ms 契约判红
+          delayMs: t[1] ?? null // 缺 delay → 视为未声明，由下面统一补 0
+        }
+      })
+    } else if (prop === 'transition-property') {
+      declared = true
+      longhandProps = splitTopLevel(value, ',').map((x) => x.trim().toLowerCase())
+    } else if (prop === 'transition-duration') {
+      declared = true
+      longhandDurations = splitTopLevel(value, ',').map((x) => timesMs(x)[0] ?? 0)
+    } else if (prop === 'transition-delay') {
+      declared = true
+      longhandDelays = splitTopLevel(value, ',').map((x) => timesMs(x)[0] ?? 0)
+    }
   }
-  return null
+
+  if (!declared) return { declared: false, covering: [] }
+
+  const baseSegments = shorthand || []
+  // 属性表：显式 transition-property 优先；否则取简写各段属性的并集；都没有则等同 all
+  const propList = longhandProps
+    ?? (baseSegments.length
+      ? baseSegments.flatMap((seg) => seg.props)
+      : ['all'])
+  // duration/delay 列表：长写优先，否则取简写各段的值（缺省 0）
+  // duration 未声明时为 null（不是 0）：只写 transition-delay 的分支会继承常驻规则的 160ms，
+  // 这里若按 0 处理就会把「只加了 delay:0ms 的命中分支」误判成 duration=0ms。
+  const durationList = longhandDurations
+    ?? (baseSegments.length ? baseSegments.map((seg) => seg.durationMs) : null)
+  const delayList = longhandDelays
+    ?? (baseSegments.length ? baseSegments.map((seg) => seg.delayMs ?? 0) : [0])
+
+  const covering = []
+  propList.forEach((propName, i) => {
+    if (propName !== 'opacity' && propName !== 'all') return
+    const durationMs = durationList && durationList.length ? durationList[i % durationList.length] : null
+    const delayMs = delayList.length ? delayList[i % delayList.length] : 0
+    // 报错文本要能直接看出是哪种写法、哪个值错了
+    const parts = []
+    if (shorthandLabel) parts.push(shorthandLabel)
+    if (longhandProps) parts.push(`transition-property:${longhandProps.join(',')}`)
+    if (longhandDurations) parts.push(`transition-duration:${longhandDurations.map((v) => `${v}ms`).join(',')}`)
+    if (longhandDelays) parts.push(`transition-delay:${longhandDelays.map((v) => `${v}ms`).join(',')}`)
+    covering.push({ durationMs, delayMs, label: parts.length ? parts.join(' + ') : 'transition' })
+  })
+  return { declared: true, covering }
 }
 
 /**
- * 正的过渡延迟：`transition-delay` 与 `transition` 简写里的 delay。
- * 必须**按顶层逗号逐段**取第二个时间，否则
- * `transition: opacity 160ms ease, color 200ms 180ms` 这种多段写法会绕过检查（只看第一个时间）。
+ * 正的过渡延迟：`transition-delay` 与 `transition` 简写里的 delay（逐段取第二个时间）。
+ * 必须按顶层逗号逐段看，否则 `transition: opacity 160ms ease, color 200ms 180ms` 会绕过检查。
  */
 function positiveTransitionDelays(body) {
   const out = []
   for (const d of decls(body)) {
     const i = d.indexOf(':')
     if (i < 0) continue
-    const prop = d.slice(0, i)
+    const prop = d.slice(0, i).toLowerCase()
     const value = d.slice(i + 1)
     if (prop === 'transition-delay') {
-      // 可多段（逗号分隔），每段都可能是正延迟
       if (splitTopLevel(value, ',').some((seg) => timesMs(seg).some((ms) => ms > 0))) out.push(d)
     } else if (prop === 'transition') {
       for (const segment of splitTopLevel(value, ',')) {
@@ -185,19 +256,17 @@ function checkC1(css) {
     }
     // 同名分支可能写多次（后写的会生效或叠加）：每一条都要合规，不能只看第一条
     for (const { rule } of found) {
-      const list = declsOf(rule)
-      const transitions = list.filter((d) => d.startsWith('transition:'))
-      if (!transitions.length) {
-        bad.push(`${target}：常驻分支没有 transition 声明（${rule.selector}）`)
+      const eff = opacityTransitions(rule.body)
+      if (!eff.declared) {
+        bad.push(`${target}：常驻分支没有过渡声明（${rule.selector}）`)
+      } else if (!eff.covering.length) {
+        bad.push(`${target}：过渡未覆盖 opacity（${rule.selector}）`)
       }
-      for (const d of transitions) {
-        const parsed = opacityTransitionOf(d.slice(d.indexOf(':') + 1))
-        if (!parsed) {
-          bad.push(`${target}：${d} 未覆盖 opacity`)
-          continue
-        }
-        if (parsed.durationMs !== 160) bad.push(`${target}：${d} 的 duration=${parsed.durationMs}ms（应为 160ms）`)
-        if (parsed.delayMs !== 0) bad.push(`${target}：${d} 的 delay=${parsed.delayMs}ms（应为 0 或缺省）`)
+      // 严口径：**所有**覆盖 opacity 的段都必须 160ms/无延迟。
+      // （规范里同属性多次出现是最后一个生效，只看第一个就会被 `opacity 160ms, opacity 300ms` 骗过）
+      for (const seg of eff.covering) {
+        if (seg.durationMs !== 160) bad.push(`${target}：${seg.label} 的 duration=${seg.durationMs}ms（应为 160ms）`)
+        if (seg.delayMs !== 0) bad.push(`${target}：${seg.label} 的 delay=${seg.delayMs}ms（应为 0 或缺省）`)
       }
       for (const d of positiveTransitionDelays(rule.body)) bad.push(`${target}：常驻过渡带正延迟 ${d}`)
     }
@@ -220,6 +289,13 @@ function checkC2(css) {
       const list = declsOf(rule)
       if (!list.includes('opacity:var(--hover-opacity, 0.4)')) bad.push(`${target}：缺 opacity:var(--hover-opacity, 0.4)（${rule.selector}）`)
       if (!list.includes('transition-delay:0ms')) bad.push(`${target}：缺 transition-delay:0ms（进入必须立刻开始淡化；${rule.selector}）`)
+      // 命中分支允许写 transition-delay:0ms；但不得再追加会改慢/加延迟的过渡声明
+      for (const seg of opacityTransitions(rule.body).covering) {
+        if (seg.durationMs !== null && seg.durationMs !== 160) {
+          bad.push(`${target}：命中分支 ${seg.label} 的 duration=${seg.durationMs}ms（应为 160ms 或省略）`)
+        }
+        if (seg.delayMs !== 0) bad.push(`${target}：命中分支 ${seg.label} 的 delay=${seg.delayMs}ms（进入不得有延迟）`)
+      }
     }
   }
   for (const rule of hoverRelatedOf(rulesOf(css))) {
@@ -354,6 +430,79 @@ test('反向验证：同名分支后写一条来遮蔽也必须被抓住（逼�
   const dropHit = `${CSS_SNIPPET}\n${'.pet-stage.hover-fade-enabled.is-hovering .pet-scale { opacity: var(--hover-opacity, 0.4); }'}\n`
   const c2Hit = checkC2(dropHit)
   assert.ok(c2Hit.some((m) => /transition-delay:0ms/.test(m)), `C2 必须检查所有同名分支，实际 ${JSON.stringify(c2Hit)}`)
+})
+
+test('反向验证：重复/混合简写里「后一段生效」的缝隙必须堵住（C1）', () => {
+  // CSS 规范：同属性在 transition 列表里出现多次时**最后一个生效**。
+  // 旧检查器只取第一个覆盖 opacity 的段 → 这两条会假绿。
+  const dup = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition: opacity 160ms ease, opacity 300ms ease;'
+  )
+  assert.notEqual(dup, CSS_SNIPPET)
+  assert.ok(checkC1(dup).some((m) => /300ms/.test(m)), `重复 opacity 段必须报错，实际 ${JSON.stringify(checkC1(dup))}`)
+
+  const mixed = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition: all 160ms ease, opacity 300ms ease;'
+  )
+  assert.ok(checkC1(mixed).some((m) => /300ms/.test(m)), `all + opacity 混合也必须报错，实际 ${JSON.stringify(checkC1(mixed))}`)
+
+  // 后一段带正延迟同样要抓
+  const dupDelay = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition: opacity 160ms ease, opacity 160ms ease 90ms;'
+  )
+  assert.ok(checkC1(dupDelay).some((m) => /90ms/.test(m)), '后一段的正延迟必须报错')
+
+  // 但两段都合规时不能误报
+  const okDup = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition: opacity 160ms ease, all 160ms ease;'
+  )
+  assert.deepEqual(checkC1(okDup), [], '两段都 160ms/无延迟时不得误报')
+})
+
+test('反向验证：长写覆盖简写（transition-duration/-delay）不得被漏掉', () => {
+  const slow = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition: opacity 160ms ease;\n  transition-duration: 300ms;'
+  )
+  assert.ok(checkC1(slow).some((m) => /300ms/.test(m)), '简写后的 transition-duration 覆盖必须报错')
+
+  const delayed = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition: opacity 160ms ease;\n  transition-delay: 120ms;'
+  )
+  assert.ok(checkC1(delayed).some((m) => /120ms/.test(m)), '简写后的 transition-delay 覆盖必须报错')
+
+  // 反向：简写在前、长写在后但值正确 → 绿；长写在前、简写重置 → 绿
+  const okLonghand = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition-duration: 160ms;\n  transition-property: opacity;'
+  )
+  assert.deepEqual(checkC1(okLonghand), [], '等价的长写写法不得误报')
+  const shorthandResets = CSS_SNIPPET.replace(
+    'transition: opacity 160ms ease;',
+    'transition-duration: 999ms;\n  transition: opacity 160ms ease;'
+  )
+  assert.deepEqual(checkC1(shorthandResets), [], '后写的简写会重置长写 → 不得误报')
+})
+
+test('反向验证：命中分支追加 transition 简写也要查（C2）', () => {
+  const hitSlow = CSS_SNIPPET.replace('transition-delay: 0ms;', 'transition: opacity 300ms ease;')
+  assert.ok(checkC2(hitSlow).some((m) => /300ms/.test(m)), `命中分支的简写 duration 必须报错，实际 ${JSON.stringify(checkC2(hitSlow))}`)
+  const hitDelay = CSS_SNIPPET.replace('transition-delay: 0ms;', 'transition-delay: 0ms;\n  transition-duration: 400ms;')
+  assert.ok(checkC2(hitDelay).some((m) => /400ms/.test(m)), '命中分支的 duration 长写必须报错')
+})
+
+test('C1 单位大小写不敏感：160MS / 0.16S 都合规', () => {
+  const upper = CSS_SNIPPET.replace('transition: opacity 160ms ease;', 'transition: opacity 160MS ease;')
+  assert.deepEqual(checkC1(upper), [], 'MS 与 ms 等价')
+  const seconds = CSS_SNIPPET.replace('transition: opacity 160ms ease;', 'transition: opacity 0.16S ease;')
+  assert.deepEqual(checkC1(seconds), [], '0.16S 等价 160ms')
+  const badUpper = CSS_SNIPPET.replace('transition: opacity 160ms ease;', 'transition: opacity 300MS ease;')
+  assert.ok(checkC1(badUpper).some((m) => /300ms/.test(m)), '大写单位也要能报出 300ms')
 })
 
 test('反向验证：C1 按 token 校验（0.16s / 带 0ms 延迟都合规，只约束值不约束写法）', () => {
