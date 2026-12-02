@@ -15,6 +15,12 @@
  * 环境变量：
  *   VLLM_PET_PROBE_TIMELINE_CSV  结果 CSV 路径（默认写到系统临时目录）
  *
+ * 覆盖范围：只覆盖**指针模式**（clickThrough=false）的 CSS 时间线；穿透会话不在本探针范围内
+ * （探针模式不进穿透会话，渲染层收不到 clickThrough=true）。环境快照（clickThrough/scale/page）
+ * 会随每个数据行回写并在报告里打印，别把一次指针模式的结果当成跨模式证据。
+ * 子进程环境：显式 VLLM_PET_PROBE_TIMELINE=1 / VLLM_PET_SMOKE=0 / VLLM_PET_DEV=0，
+ * 避免外部残留的 SMOKE 把窗口变成隐藏（隐藏窗口会节流，测不出时间线）。
+ *
  * 阈值来自方案 §5.3/E1–E4；改前基线里 E1dim/E2 **预期为红**（这正是探针灵敏度的证据）。
  * 判定函数是纯函数并导出，tests/hover-timeline-probe.test.mjs 用合成时间线验证「改前红/改后绿」。
  */
@@ -35,8 +41,13 @@ export const THRESHOLDS = {
   plateauMs: 250,
   plateauEps: 0.01,
   jitterStepMs: 150,
-  jitterMax: 0.05
+  jitterMax: 0.05,
+  /** 超过它就是「没真的变淡」：灵敏度守卫用它，避免 0.4/0.45 等裸数字散落在调用点 */
+  dimmedMax: 0.9
 }
+
+/** 必备场景：缺任何一个就无法得出结论（宁可报失败，不可只凭剩下几个判绿） */
+export const REQUIRED_SCENARIOS = ['E1dim', 'E2', 'E3']
 
 /** 取时间线上最后一个指定类型（或标签）的打点时刻；没有给 null */
 export function lastMark(marks, types) {
@@ -145,7 +156,7 @@ export function evaluateScenario(scenario, thresholds = THRESHOLDS) {
   if (kind === 'recover') {
     const ms = recoveryMs(samples, anchor, thresholds.opaque)
     // 灵敏度守卫：没真的变淡过的话，「很快回满」毫无意义（会假绿）
-    const dimmed = Number.isFinite(meta.dimOpacity) && meta.dimOpacity <= 0.9
+    const dimmed = Number.isFinite(meta.dimOpacity) && meta.dimOpacity <= thresholds.dimmedMax
     const ok = meta.assert ? (dimmed && ms !== null && ms <= thresholds.recoverMs) : null
     const dwell = meta.dwellMs === undefined ? '' : `驻留 ${meta.dwellMs}ms`
     const detail = !dimmed && meta.assert
@@ -162,11 +173,11 @@ export function evaluateScenario(scenario, thresholds = THRESHOLDS) {
   }
 
   if (kind === 'oscillate') {
-    const plateau = longestDimPlateau(samples, thresholds)
+    const plateau = longestDimPlateau(samples, { minMs: thresholds.plateauMs, eps: thresholds.plateauEps })
     const ms = recoveryMs(samples, anchor, thresholds.opaque)
     const low = minOpacity(samples)
     // 灵敏度守卫：振荡期完全没变淡，说明场景没打中命中区（不是「没平台」）
-    const sawDim = low !== null && low <= 0.9
+    const sawDim = low !== null && low <= thresholds.dimmedMax
     const ok = meta.assert
       ? sawDim && plateau === null && ms !== null && ms <= thresholds.recoverMs
       : null
@@ -209,12 +220,41 @@ export function evaluateAll(scenarios, thresholds = THRESHOLDS) {
 export function formatReport(results) {
   const flag = (ok) => (ok === null ? '参考' : ok ? '✅ ' : '❌ ')
   const width = Math.max(2, ...results.map((r) => String(r.scenario).length))
-  const lines = results.map((r) => `[probe-timeline] ${String(r.scenario).padEnd(width)} ${flag(r.ok)} ${r.detail}`)
+  return results.map((r) => `[probe-timeline] ${String(r.scenario).padEnd(width)} ${flag(r.ok)} ${r.detail}`).join('\n')
+}
+
+/**
+ * 总判定（纯函数）：子进程退出码 + 必备场景齐全 + 逐场景结果，三者全绿才算通过。
+ * 之前只看出码/只看逐场景都是错的：探针进程崩了仍可能打出一半数据（假绿），
+ * 缺场景时剩下的场景全绿也不代表验收条件满足。
+ */
+export function judge({ code, scenarios } = {}, thresholds = THRESHOLDS) {
+  const list = Array.isArray(scenarios) ? scenarios : []
+  const results = evaluateAll(list, thresholds)
+  const present = new Set(list.map((s) => s?.scenario))
+  const missing = REQUIRED_SCENARIOS.filter((id) => !present.has(id))
   const failed = results.filter((r) => r.ok === false).map((r) => r.scenario)
-  const verdict = failed.length
-    ? `结论：${failed.join(' / ')} 未通过（改前基线预期 E1dim / E2 为红）`
-    : '结论：全部通过的场景都通过（改前基线里 E1dim / E2 应至少一个为红）'
-  return [...lines, `[probe-timeline] ${verdict}`].join('\n')
+  const processFailed = code !== 0
+  const ok = !processFailed && missing.length === 0 && failed.length === 0
+  return { ok, exitCode: ok ? 0 : 1, processFailed, missing, failed, results }
+}
+
+/** 总判定的文本：逐场景表 + 缺场景/进程异常/退出码 */
+export function formatJudge(verdict) {
+  const lines = [formatReport(verdict.results || [])]
+  if (verdict.missing?.length) lines.push(`[probe-timeline] 缺必备场景：${verdict.missing.join(', ')}（缺任何一项都不能判绿）`)
+  if (verdict.processFailed) lines.push('[probe-timeline] 子进程退出码非 0：探针异常结束，结果不可信')
+  lines.push(verdict.ok
+    ? '[probe-timeline] 结论：必备场景齐全、逐项通过、进程正常 → 退出码 0'
+    : `[probe-timeline] 结论：未通过（${[...(verdict.processFailed ? ['进程异常'] : []), ...(verdict.missing?.length ? [`缺 ${verdict.missing.join('/')}`] : []), ...(verdict.failed?.length ? [`判红 ${verdict.failed.join('/')}`] : [])].join('，')}）→ 退出码 ${verdict.exitCode}`)
+  return lines.join('\n')
+}
+
+/** 环境快照（来自数据行的 meta.env）：证明这份结果测的是什么模式/缩放/页面 */
+export function describeEnv(scenarios) {
+  const env = (scenarios || []).map((s) => s?.meta?.env).find(Boolean)
+  if (!env) return '[probe-timeline] 环境：数据行未带 meta.env（无法确认模式）'
+  return `[probe-timeline] 环境：clickThrough=${env.clickThrough === true} scale=${env.scale ?? '-'} page=${env.page ?? '-'}`
 }
 
 /** 写 CSV：每个采样点一行，文件头用注释行带出场景标记，便于人工对齐 */
@@ -239,7 +279,13 @@ function runElectron({ timeoutMs = 90000 } = {}) {
     const electronBin = path.join(ROOT, 'node_modules', '.bin', isWin ? 'electron.cmd' : 'electron')
     const child = spawn(electronBin, ['.'], {
       cwd: ROOT,
-      env: { ...process.env, VLLM_PET_PROBE_TIMELINE: '1' },
+      env: {
+        ...process.env,
+        // 三个开关显式给定：外部残留的 SMOKE 会把窗口变成隐藏（丢帧/节流），DEV 会去连 dev server
+        VLLM_PET_PROBE_TIMELINE: '1',
+        VLLM_PET_SMOKE: '0',
+        VLLM_PET_DEV: '0'
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: isWin
     })
@@ -279,17 +325,16 @@ async function main() {
     process.exit(1)
   }
 
-  const results = evaluateAll(scenarios)
-  console.log(`\n${formatReport(results)}`)
+  const verdict = judge({ code, scenarios })
+  console.log(`\n${describeEnv(scenarios)}`)
+  console.log(formatJudge(verdict))
   console.log(`[probe-timeline] CSV: ${writeCsv(scenarios, process.env.VLLM_PET_PROBE_TIMELINE_CSV)}`)
 
-  const failed = results.some((r) => r.ok === false)
-  if (failed) {
-    console.log('[probe-timeline] 有断言未通过 → 退出码 1（探针灵敏：改前基线应复现失败）')
-    process.exit(1)
+  if (verdict.exitCode !== 0) {
+    console.error('[probe-timeline] 有未通过项 → 退出码 1（探针灵敏：改前基线应复现失败）')
+    if (code !== 0) printTail(stderr || stdout)
   }
-  console.log('[probe-timeline] 全部断言通过 → 退出码 0')
-  process.exit(0)
+  process.exit(verdict.exitCode)
 }
 
 // 只有直接运行时才跑主流程（被测试 import 时不启动 Electron）

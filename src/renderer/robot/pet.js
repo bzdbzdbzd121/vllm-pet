@@ -72,9 +72,9 @@ export class PetView {
     this.onDebug = null // 由入口注入：诊断日志通道（VLLM_PET_DEBUG_HOVER=1 才有）
     this._debugHover = false
     this._leaveSeq = 0
-    // { at, count, inFlight, token }：合并窗内最近一次离开确认（≤100ms 短路）。
-    // 阶段 0 起多记 inFlight/token 两个**只用于日志**的字段：结算时把 inFlight 置 false，
-    // 好让现场日志能读出「窗内被丢弃的 leave（dirty）+ 是否还有在飞确认」。判定只看 at/count。
+    // { at, count, dropped, inFlight, token }：合并窗内最近一次离开确认（≤100ms 短路）。
+    // 阶段 0 起多记 dropped/inFlight/token 三个**只用于日志**的字段：dropped = 被窗丢弃且不补发的 leave 条数，
+    // 结算时把 inFlight 置 false，好让现场日志能读出「窗内丢了几条 + 是否还有在飞确认」。判定只看 at/count。
     this._leaveVerify = null
     this._leaveVerifyToken = 0
 
@@ -519,10 +519,11 @@ export class PetView {
     const nowMs = Date.now()
     if (this._leaveVerify && nowMs - this._leaveVerify.at < LEAVE_VERIFY_COALESCE_MS) {
       this._leaveVerify.count += 1
-      // 阶段 0 取证：count>1 即「窗内确有被丢弃的 leave」（阶段 2 的 dirty 补发信号，今天只观察）。
+      // 阶段 0 取证：dropped = 本窗内被丢弃、不补发的 leave 条数（阶段 2 的窗尾补发信号；今天只观察）。
+      this._leaveVerify.dropped += 1
       this._dbgLazy(() => `leave-verify(${kind}) 合并（${nowMs - this._leaveVerify.at}ms 内第 ${this._leaveVerify.count} 次）`
         + ` ts=${fmtTs(e?.timeStamp)} seq=${this._leaveSeq} count=${this._leaveVerify.count}`
-        + ` dirty=${this._leaveVerify.count > 1} inFlight=${this._leaveVerify.inFlight}`)
+        + ` dropped=${this._leaveVerify.dropped} inFlight=${this._leaveVerify.inFlight}`)
       return
     }
     const seq = ++this._leaveSeq
@@ -542,9 +543,9 @@ export class PetView {
       return
     }
     const token = ++this._leaveVerifyToken
-    this._leaveVerify = { at: nowMs, count: 1, inFlight: true, token }
+    this._leaveVerify = { at: nowMs, count: 1, dropped: 0, inFlight: true, token }
     this._dbgLazy(() => `leave-verify(${kind}) → 询问主进程 ts=${fmtTs(e?.timeStamp)} seq=${seq}`
-      + ` count=1 dirty=false inFlight=true`)
+      + ` count=1 dropped=0 inFlight=true`)
     pending.then(
       (state) => {
         this._markLeaveSettled(token)
@@ -552,7 +553,8 @@ export class PetView {
         if (!state || !state.clickThrough) { clear(`${kind}-session-ended`); return }
         if (!state.cursor) { clear(`${kind}-outside`); return }
         this._dbgLazy(() => `leave-verify(${kind}) → 主进程确认光标仍在窗口内，保持淡化`
-          + ` seq=${this._leaveSeq} count=${this._leaveVerify?.count ?? 0} dirty=${(this._leaveVerify?.count ?? 0) > 1} inFlight=false`)
+          + ` seq=${this._leaveSeq} count=${this._leaveVerify?.count ?? 0}`
+          + ` dropped=${this._leaveVerify?.dropped ?? 0} inFlight=${this._leaveVerify?.inFlight ?? false}`)
       },
       () => {
         this._markLeaveSettled(token)

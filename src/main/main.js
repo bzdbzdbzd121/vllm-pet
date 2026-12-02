@@ -6,6 +6,7 @@
  *   VLLM_PET_SMOKE=1  冒烟模式：临时 userData、隐藏窗口、截图后自动退出
  *   VLLM_PET_PROBE_TIMELINE=1  时间线探针模式（阶段 0 取证）：临时 userData、**可见**窗口、
  *     关闭后台节流，跑完 opacity 时间线后自动退出（入口：scripts/probe-hover-timeline.mjs）
+ *     注意：探针模式不读 VLLM_PET_SMOKE_*，且**不覆盖**穿透会话（只测指针模式的 CSS 时间线）
  */
 import {
   app,
@@ -26,7 +27,7 @@ import os from 'node:os'
 import { fileURLToPath } from 'node:url'
 import { ConfigStore } from './config-store.js'
 import { createHoverMonitor, shouldRunHoverMonitor } from './hover-monitor.js'
-import { runHoverTimelineProbe } from './hover-timeline-probe.js'
+import { resolveProbeMode, runHoverTimelineProbe } from './hover-timeline-probe.js'
 import { PollerService } from './poller-service.js'
 import { UpdateService } from './updater.js'
 
@@ -44,12 +45,15 @@ function windowSize(config) {
   return [Math.round(BASE_W * scale), Math.round((BASE_H + extra) * scale)]
 }
 
-// 时间线探针：沿用冒烟的「临时 userData + 不启托盘/更新」，但窗口必须可见（隐藏窗口会节流渲染与定时器）
-const PROBE_TIMELINE = process.env.VLLM_PET_PROBE_TIMELINE === '1'
-const SMOKE = process.env.VLLM_PET_SMOKE === '1' || PROBE_TIMELINE
-// 只属于冒烟截图的自动退出路径：探针模式自己控制时长
-const HEADLESS_SMOKE = SMOKE && !PROBE_TIMELINE
-const DEV = process.env.VLLM_PET_DEV === '1'
+/* ---------------- 运行模式（三个独立开关，纯函数在 hover-timeline-probe.js） ---------------- */
+// 探针模式只借用冒烟的「临时 userData + 不建托盘/更新」两件事：
+// 它不继承 VLLM_PET_SMOKE_* 的任何入口（PAGE/SIZE/HASH/APIBASE/SCALE/DELAY 仍由 SMOKE 把关），
+// 也不会因为外部残留 VLLM_PET_SMOKE=1 变成隐藏窗口（spawner 显式把 SMOKE/DEV 置 0）。
+const MODE = resolveProbeMode(process.env)
+const PROBE_TIMELINE = MODE.probe
+const SMOKE = MODE.smoke
+const EPHEMERAL = MODE.ephemeral
+const DEV = MODE.dev
 
 if (PROBE_TIMELINE) {
   // 160ms 级的时间线不能被后台节流扭曲；只在探针模式追加，正常运行零影响
@@ -57,10 +61,10 @@ if (PROBE_TIMELINE) {
   app.commandLine.appendSwitch('disable-background-timer-throttling')
 }
 
-if (SMOKE) {
+if (EPHEMERAL) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'vllm-pet-smoke-'))
   app.setPath('userData', tmp)
-  console.log('[smoke] userData =', tmp)
+  console.log(`[${PROBE_TIMELINE ? 'probe-timeline' : 'smoke'}] userData =`, tmp)
 }
 
 /**
@@ -96,6 +100,7 @@ let lastTrayHintKey = null
 /**
  * 会话条件：穿透开 + 悬停功能开 + 窗口可见 + 未最小化 + 未锁屏 + 非冒烟（+ 平台支持）。
  * 平台不支持时 shouldRunHoverMonitor 恒 false → 零行为（不起定时器、不推送、状态不变）。
+ * 探针模式也传 smoke=true：时间线探针只覆盖指针模式，不进穿透会话（否则指针确认链路会混进时间线）。
  */
 function hoverSessionActive() {
   if (!win || win.isDestroyed()) return false
@@ -107,7 +112,7 @@ function hoverSessionActive() {
     visible: win.isVisible(),
     minimized: win.isMinimized(),
     locked: powerPaused,
-    smoke: SMOKE
+    smoke: SMOKE || PROBE_TIMELINE
   })
 }
 
@@ -190,7 +195,7 @@ function createWindow() {
     resizable: false,
     skipTaskbar: true,
     hasShadow: false,
-    show: !HEADLESS_SMOKE,
+    show: MODE.visible,
     alwaysOnTop: config.window?.alwaysOnTop !== false,
     opacity: config.window?.opacity ?? 1,
     webPreferences: {
@@ -226,7 +231,7 @@ function createWindow() {
     hoverMode = false
     win = null
   })
-  if (HEADLESS_SMOKE) runSmokeCapture()
+  if (SMOKE) runSmokeCapture()
   if (PROBE_TIMELINE) runTimelineProbeCapture()
   return win
 }
@@ -666,7 +671,18 @@ function runTimelineProbeCapture() {
   }, 60000)
   win.webContents.once('did-finish-load', async () => {
     try {
-      await runHoverTimelineProbe(win, { root: ROOT, log: (m) => console.log(m), error: (m) => console.error(m) })
+      const config = store.load()
+      await runHoverTimelineProbe(win, {
+        root: ROOT,
+        log: (m) => console.log(m),
+        error: (m) => console.error(m),
+        // 环境快照写进每个数据行：事后能确认「测的是指针模式、几档缩放、哪个页面」
+        env: {
+          clickThrough: hoverMode,
+          scale: Number(config.window?.scale) > 0 ? Number(config.window.scale) : 1,
+          page: 'pet.html'
+        }
+      })
       clearTimeout(deadline)
       app.exit(0)
     } catch (err) {
@@ -704,7 +720,7 @@ if (!gotLock) {
     }
     registerIpc()
     createWindow()
-    if (!SMOKE) {
+    if (!EPHEMERAL) {
       createTray()
       poller = new PollerService({
         getConfig: () => store.load(),
@@ -743,7 +759,7 @@ if (!gotLock) {
       poller = new PollerService({
         getConfig: () => store.load(),
         onStatus: (snap) => {
-          console.log('[smoke] state =', snap.state, 'hint =', snap.hint || '', 'err =', snap.error || '')
+          console.log(`[${PROBE_TIMELINE ? 'probe-timeline' : 'smoke'}] state =`, snap.state, 'hint =', snap.hint || '', 'err =', snap.error || '')
           win?.webContents.send('status:update', snap)
         }
       })
@@ -753,7 +769,7 @@ if (!gotLock) {
 
   app.on('window-all-closed', () => {
     // 桌宠常驻托盘，关窗不退出；仅非 darwin 且无托盘时退出
-    if (SMOKE) app.quit()
+    if (EPHEMERAL) app.quit()
   })
   app.on('before-quit', () => {
     // 已暂存的 Windows 更新在这一刻才启动助手（一次性标记在 updater 内部）

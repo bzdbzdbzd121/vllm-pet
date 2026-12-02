@@ -72,17 +72,23 @@
       return { samples: state.samples.slice(), marks: state.marks.slice(), sampleMs: SAMPLE_MS }
     },
 
-    /** 几何/状态快照：驱动器用它选目标点、确认进入有效 */
+    /** 几何/状态快照：驱动器用它选目标点、确认进入有效，并在进入失败时把矩形带进报错 */
     probe() {
-      const el = document.getElementById('app')
-      const r = el?.getBoundingClientRect?.()
+      const box = (el) => {
+        const r = el?.getBoundingClientRect?.()
+        return r ? { left: r.left, top: r.top, right: r.right, bottom: r.bottom } : null
+      }
+      const appEl = document.getElementById('app')
+      const appRect = appEl?.getBoundingClientRect?.()
       const st = stageEl()
       return {
-        w: Math.round(r?.width || 0),
-        h: Math.round(r?.height || 0),
+        w: Math.round(appRect?.width || 0),
+        h: Math.round(appRect?.height || 0),
         hovering: isHovering(),
         fadeEnabled: Boolean(st?.classList?.contains('hover-fade-enabled')),
-        opacity: readOpacity()
+        opacity: readOpacity(),
+        appRect: box(appEl),
+        scaleRect: box(document.querySelector('.pet-scale'))
       }
     }
   }

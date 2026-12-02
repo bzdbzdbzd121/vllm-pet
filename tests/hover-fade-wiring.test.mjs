@@ -543,7 +543,7 @@ test('阶段 0 诊断字段：时间戳 / 矩形四边 / 代次 / 合并窗 coun
   const mergeLine = lines.find((l) => /leave-verify\(pointercancel\) 合并/.test(l))
   assert.ok(mergeLine, '合并事件必须出现在日志里')
   assert.match(mergeLine, /count=2/)
-  assert.match(mergeLine, /dirty=true/, 'dirty=true 就是「窗内确有被丢弃的 leave」')
+  assert.match(mergeLine, /dropped=1/, 'dropped 实读：窗内被丢弃且不补发的 leave 只有 1 条')
   assert.match(mergeLine, /inFlight=false/, '前一条确认已结算，此时无在飞确认')
   assert.match(mergeLine, /ts=2050/)
 
