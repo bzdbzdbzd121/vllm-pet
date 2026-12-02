@@ -77,8 +77,12 @@ async function boot() {
   pet.onSystemEvent = () => bridge?.reportHoverEvent?.()
   // 穿透会话里 pointerleave 不可靠：由主进程单次采样确认真实光标（只有确认离开才复位）
   pet.onVerifyLeave = () => bridge?.getHoverState?.() ?? null
-  // 阶段 3：事件饥饿单发复核（只清不亮）——纯采样，不触发主进程推送
-  pet.onPeekHoverCursor = () => bridge?.peekHoverCursor?.() ?? null
+  // 阶段 3：事件饥饿单发复核（只清不亮）——纯采样，不触发主进程推送。
+  // 时间线探针会话**不接线**：探针用 sendInputEvent 造淡化，而复核会在 400ms 后读**真实**物理光标
+  // （通常在矩形外）→ clearHoverFade('recheck-outside') 会把合成时间线清掉，E3 不可复现。
+  if (bridge?.probeTimeline !== true) {
+    pet.onPeekHoverCursor = () => bridge?.peekHoverCursor?.() ?? null
+  }
   // 诊断日志通道（VLLM_PET_DEBUG_HOVER=1 时才打开；默认关闭、零开销）
   pet.setDebugHover(bridge?.debugHoverEnabled === true)
   pet.onDebug = (msg) => bridge?.debugHover?.(msg)

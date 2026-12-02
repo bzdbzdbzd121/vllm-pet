@@ -76,7 +76,7 @@ scripts/mock-vllm.mjs       假推理服务（--backend vllm|sglang、--no-metri
 scripts/probe-load.mjs      排障用：打印某地址的采集结果（状态/引擎/数据来源/逐项 HTTP 码）
 scripts/smoke.mjs           集成冒烟（隐藏窗口 + 截图，见 §5）
 scripts/dev-desktop.mjs     vite dev server + Electron 热更新联调
-tests/*.test.mjs            node --test，89 个用例
+tests/*.test.mjs            node --test（用例数随版本变化，以 `npm test` 输出为准）
 ```
 
 ## 3. 关键设计决策（勿轻易推翻）
@@ -230,8 +230,9 @@ tests/*.test.mjs            node --test，89 个用例
      ⑤ **裁决按矩形和解（D3）**：主进程只回答「在不在窗口内」；`cursor` 存在时用归一化坐标换算成
      客户端坐标，再用 `containsPoint(getHoverRect(), …)` 判命中矩形 —— 窗内矩形外必须清
      （reason `…-in-window-outside-rect`），矩形内保持（幂等、不动代次）。
-     ⑥ 清理：`setClickThroughHover(any)` / 关功能 / `power:pause` 统一走 `clearHoverState()` →
-     `_clearLeaveFlush()`（`epoch++`、丢 `dirty`、取消定时器、重置窗基准），在飞结果全部作废。
+     ⑥ 清理：三者走的入口不同，效果一致（`epoch++`、丢 `dirty`、取消定时器、重置窗基准，在飞结果作废）——
+     `setClickThroughHover(any)` 直接调 `_clearLeaveFlush()`（会话切换只清离开确认，状态另有 `clearHoverFade`）；
+     关功能（`setHoverFade(false)`）与 `power:pause` 走 `clearHoverState()`（= `_clearLeaveFlush()` + `clearHoverFade()`）。
      ⑦ 防御上限：补发在飞时按窗长顺延，最多 5 次（`LEAVE_VERIFY_MAX_RETRIES`），
      防止 IPC 悬挂时定时器链无限循环。
    - **事件饥饿单发复核（D4，仅指针模式）**：给锁存一条不依赖离开事件的收敛通道（I1 的兜底）。
@@ -241,6 +242,8 @@ tests/*.test.mjs            node --test，89 个用例
      （仅当本轮悬停还没有被采纳的答复时退；重新武装仍要等新的证据或又一个 400ms，不会退化成轮询）。
      红线：**只清不亮**（读到矩形内返回 false、不动锁存）、`readable:false` / 抛错 / reject 一律不动状态、
      穿透会话**一次都不问**（`_renewHoverRecheck` + `_runHoverRecheck` 双门控，避免两套机制叠加）。
+     时间线探针会话（`VLLM_PET_PROBE_TIMELINE=1`）**不接线**复核（`pet-main.js` 看 `bridge.probeTimeline`）：
+     探针用合成输入造淡化，复核读的是真实物理光标，会清掉合成时间线（E3 必红）。
      采样走 `hover:cursor:peek` → `sampleCursorOnce()`：**纯采样**，与 `hover:cursor:get` 的区别就是
      不调用 `sync()`（后者末尾 `emit(payload, true, 'sync')` 会强制推一次，查询带副作用）。
    - 诊断开关 `VLLM_PET_DEBUG_HOVER=1`（默认关闭，零开销）：主进程打印会话进出原因、每次 emit 的 payload/
@@ -251,8 +254,9 @@ tests/*.test.mjs            node --test，89 个用例
      VLLM_PET_DEBUG_HOVER=1 npm start     # 开发；打包版用同名环境变量启动
      ```
    - **残余风险（v0.3.6，按影响排序）**：
-     ① 穿透会话 + 主进程读数冻结：D4 复核用的是同一个读数源，在这种情况下**帮不上忙**（会拿到同样冻结的
-     答案），残留淡化仍无时间上限 —— 唯一防线是平台门槛 2A 第 3 项（读数不冻结）。
+     ① 穿透会话没有任何**时间上限兜底**：渲染层的 D4 复核在穿透会话里被禁用，即便不禁用，它读的也是
+     同一个 `getCursorScreenPoint()` API —— 读数冻结时拿不到真值，清与不清都不可信。
+     唯一防线是平台门槛 2A 第 3 项（穿透模式下读数不冻结），未过即把该平台从白名单移除。
      ② 拖动时窗口跟随系统光标短暂滑出矩形会有一次 160ms 明暗回弹：这是去掉 180ms 宽限的**已接受代价**
      （M4 实机确认观感；不可接受时另立项，不恢复 delay）。
      ③ 动画位移预算：celebrate 的 −26px 超出 12×缩放的外扩预算，静止在矩形边界上遇到庆祝仍可能有一次过渡

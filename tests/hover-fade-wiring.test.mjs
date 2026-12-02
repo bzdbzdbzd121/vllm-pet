@@ -1199,6 +1199,9 @@ test('阶段 3 接线：main 注册 hover:cursor:peek（纯采样，不调 sync�
   const petMain = read('src/renderer/pet-main.js')
   assert.match(petMain, /pet\.onPeekHoverCursor = /, 'pet-main 必须接线 onPeekHoverCursor')
   assert.match(petMain, /bridge\?\.peekHoverCursor\?\.\(\)/, 'pet-main 必须调用 bridge.peekHoverCursor')
+  // 时间线探针会话禁用复核：否则 400ms 后用真实物理光标把合成时间线清掉（E3 必红）
+  assert.match(petMain, /if \(bridge\?\.probeTimeline !== true\)/, '探针会话必须跳过复核接线')
+  assert.match(preload, /probeTimeline: process\.env\.VLLM_PET_PROBE_TIMELINE === '1'/, 'preload 必须暴露探针模式标志')
 })
 
 test('穿透会话：退出后重新武装 pointerover（指针静止也能恢复判定）', () => {

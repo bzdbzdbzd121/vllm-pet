@@ -55,6 +55,11 @@ node scripts/probe-hover-timeline.mjs
 预期（改后）：退出码 **0**；E1dim `recover ≤ 260ms`（预期 ≈160ms）；E2 无 ≥250ms 平台且停手 ≤260ms；
 E3 抖动 `≤0.05`；E4 仍跳过（拖动跟随系统光标，注入式事件注不进去）。
 
+> **前提（重要）：探针会话禁用 D4 复核。** 探针用 `sendInputEvent` 合成进出，而 D4 复核在 400ms 后会去读
+> **真实物理光标**（通常落在矩形外）→ `clearHoverFade('recheck-outside')` 会把合成时间线清掉，E3 必红。
+> 因此 `VLLM_PET_PROBE_TIMELINE=1` 时渲染层不接线 `onPeekHoverCursor`（`pet-main.js` 里的 `bridge.probeTimeline`
+> 分支）。若有人为了测「复核与合成时间线的交互」而打开接线，E3 的结论必须另立前提，不能沿用本表。
+
 ### 1.3 记录表
 
 | 项目 | 平台 / 缩放 | 改前（预期红） | 改后（预期绿） | 备注 |
@@ -72,21 +77,29 @@ E3 抖动 `≤0.05`；E4 仍跳过（拖动跟随系统光标，注入式事件�
 阶段 0 的日志字段已就位，这里只差一份真实样例。
 
 ```bash
-VLLM_PET_DEBUG_HOVER=1 npm start     # 打包版用同名环境变量启动
+npm run build                        # 取证跑的是 dist 产物，先构建（探针/诊断都读 dist）
+VLLM_PET_DEBUG_HOVER=1 npm start     # bash / macOS / Linux
+```
+
+```powershell
+npm run build
+$env:VLLM_PET_DEBUG_HOVER='1'; npm start    # PowerShell（Windows）
+# 用完清掉：Remove-Item Env:VLLM_PET_DEBUG_HOVER
 ```
 
 1. 打开「点击穿透」，在宠物上**快速移入移出 20 次**（每次停留 <100ms），然后停手。
-2. 终端里圈出 `[hover-debug]` 段，重点看三行：
-   - `leave-verify(pointerleave) → 询问主进程 … count=1 dropped=0 dirty=false inFlight=true`
-   - `leave-verify(…) 合并（…ms 内第 2 次）… count=2 dropped=1 dirty=true inFlight=false`（字段顺序以实际日志为准）
-   - 结算行（`leave-verify(…) 结算 … dirty=… inFlight=false`）或 `clear reason=…`
-3. 期望形态：**存在 `count=2 dropped=1 inFlight=false` 且其后必定有一次补发确认**（阶段 2 的 I2）。
-   若只有 `count=2` 而没有任何后续确认，直接记为回归。
+2. 终端里圈出 `[hover-debug]` 段，重点看三类行：
+   - 发起：`leave-verify(pointerleave) → 询问主进程 … count=1 dropped=0 dirty=false inFlight=true`
+   - 合并：`leave-verify(…) 合并（…ms 内第 2 次）… count=2 dropped=1 dirty=… inFlight=…`
+   - 结算：`leave-verify(…) 结算 … dirty=… inFlight=false` 或 `clear reason=…`
+3. 期望形态（判定只看前两个字段）：**存在 `count=2` 且 `dropped=1` 的合并行**，并且其后必定还有一次
+   `询问主进程`（阶段 2 的 I2）。`inFlight` **两种取值都可能正确** —— 合并发生时第一条确认可能还在飞
+   （`true`），也可能刚结算（`false`）；不要用 `inFlight` 判定回归。若合并行之后再无任何确认，记为回归。
 4. 同时确认 D4 没有在穿透会话里发问：日志里不应出现 `recheck:`（穿透会话双门控）。
 
 | 项目 | 平台 | 结论 | 备注 |
 |---|---|---|---|
-| `count=2 dropped=1 inFlight=false` 形态 | 待实机 | 待实机 | |
+| `count=2 dropped=1` 合并行（`inFlight` 不看） | 待实机 | 待实机 | |
 | 其后必有补发确认（I2） | 待实机 | 待实机 | |
 | 穿透会话无 `recheck:`（B6） | 待实机 | 待实机 | |
 | 风暴期确认次数 ≤1 次/100ms | 待实机 | 待实机 | 数 `询问主进程` 行 |

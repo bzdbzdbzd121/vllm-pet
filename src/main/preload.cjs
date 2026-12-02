@@ -38,6 +38,9 @@ contextBridge.exposeInMainWorld('vllmPet', {
   peekHoverCursor: () => ipcRenderer.invoke('hover:cursor:peek'),
   // 诊断（VLLM_PET_DEBUG_HOVER=1）：渲染层把状态源/锁存/清状态栈发到主进程统一打印
   debugHoverEnabled: process.env.VLLM_PET_DEBUG_HOVER === '1',
+  // 时间线探针会话（VLLM_PET_PROBE_TIMELINE=1）：渲染层据此**不接线** D4 复核，
+  // 否则 400ms 后会用真实物理光标把合成时间线的淡化清掉（E3 必红）
+  probeTimeline: process.env.VLLM_PET_PROBE_TIMELINE === '1',
   debugHover: (msg) => ipcRenderer.send('hover:debug', String(msg)),
   // 事件源存活证明：渲染层收到「带坐标的转发指针事件」时上报一次（穿透会话内）
   reportHoverEvent: () => ipcRenderer.send('hover:event'),
