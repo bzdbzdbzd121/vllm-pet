@@ -22,6 +22,8 @@ import {
   formatReport,
   formatJudge,
   describeEnv,
+  newestFile,
+  checkDistFreshness,
   writeCsv
 } from '../scripts/probe-hover-timeline.mjs'
 import { runHoverTimelineProbe, resolveProbeMode, DEFAULTS, PROBE_OPACITY, DATA_TAG } from '../src/main/hover-timeline-probe.js'
@@ -429,6 +431,66 @@ test('judge：空数据/无参数不抛错，也不得判绿', () => {
 test('describeEnv：把环境快照打出来（没带 meta.env 时明确说无法确认）', () => {
   assert.match(describeEnv([{ meta: { env: { clickThrough: false, scale: 1, page: 'pet.html' } } }]), /clickThrough=false scale=1 page=pet\.html/)
   assert.match(describeEnv([{}]), /未带 meta\.env/)
+})
+
+test('checkDistFreshness：没构建、dist 比 src 旧都要报错，重新构建后才放行', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-fresh-'))
+  const distDir = path.join(base, 'dist')
+  const srcDir = path.join(base, 'src', 'renderer')
+  const assetsDir = path.join(distDir, 'assets')
+  fs.mkdirSync(assetsDir, { recursive: true })
+  fs.mkdirSync(path.join(srcDir, 'robot'), { recursive: true })
+
+  // 1) 根本没构建：dist/pet.html 缺失
+  const missing = checkDistFreshness({ distDir, srcDir })
+  assert.equal(missing.ok, false)
+  assert.equal(missing.reason, 'missing')
+  assert.match(missing.message, /pet\.html/)
+
+  const pet = path.join(distDir, 'pet.html')
+  const distAsset = path.join(assetsDir, 'pet-abc.js')
+  const srcFile = path.join(srcDir, 'robot', 'pet.js')
+  fs.writeFileSync(pet, 'x')
+  fs.writeFileSync(distAsset, 'x')
+  fs.writeFileSync(srcFile, 'x')
+  const old = new Date('2026-01-01T00:00:00Z')
+  const mid = new Date('2026-01-02T00:00:00Z')
+  const fresh = new Date('2026-01-03T00:00:00Z')
+
+  // 2) 改了 src/renderer 但没重新 build：dist 最新文件早于 src 最新文件
+  fs.utimesSync(pet, old, old)
+  fs.utimesSync(distAsset, old, old)
+  fs.utimesSync(srcFile, mid, mid)
+  const stale = checkDistFreshness({ distDir, srcDir })
+  assert.equal(stale.ok, false)
+  assert.equal(stale.reason, 'stale')
+  assert.match(stale.message, /dist 过期/)
+  assert.equal(path.basename(stale.srcNewest.file), 'pet.js')
+  assert.equal(path.basename(stale.distNewest.file), 'pet-abc.js')
+
+  // 3) 重新构建（dist 比 src 新）→ 放行
+  fs.utimesSync(pet, fresh, fresh)
+  fs.utimesSync(distAsset, fresh, fresh)
+  const ok = checkDistFreshness({ distDir, srcDir })
+  assert.equal(ok.ok, true)
+  assert.equal(ok.reason, null)
+  assert.equal(ok.message, '')
+})
+
+test('newestFile：递归取最新文件，空目录/不存在目录给 null', () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-newest-'))
+  const nested = path.join(base, 'a', 'b')
+  fs.mkdirSync(nested, { recursive: true })
+  const shallow = path.join(base, 'shallow.txt')
+  const deep = path.join(nested, 'deep.txt')
+  fs.writeFileSync(shallow, 'x')
+  fs.writeFileSync(deep, 'x')
+  fs.utimesSync(shallow, new Date('2026-01-01T00:00:00Z'), new Date('2026-01-01T00:00:00Z'))
+  fs.utimesSync(deep, new Date('2026-01-02T00:00:00Z'), new Date('2026-01-02T00:00:00Z'))
+  assert.equal(path.basename(newestFile(base).file), 'deep.txt', '必须递归到子目录')
+  assert.equal(newestFile(path.join(base, 'nope')), null, '目录不存在给 null')
+  const empty = fs.mkdtempSync(path.join(os.tmpdir(), 'probe-empty-'))
+  assert.equal(newestFile(empty), null, '空目录给 null')
 })
 
 test('writeCsv：写出采样点与标记注释，路径可指定', () => {

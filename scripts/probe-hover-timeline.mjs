@@ -291,6 +291,66 @@ export function writeCsv(scenarios, filePath) {
   return target
 }
 
+/**
+ * 目录里最新的普通文件（递归）；目录不存在/为空给 null。用于 dist 新鲜度校验。
+ * @returns {{ file: string, mtimeMs: number } | null}
+ */
+export function newestFile(dir) {
+  let best = null
+  const walk = (d) => {
+    let entries
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      const p = path.join(d, entry.name)
+      if (entry.isDirectory()) {
+        walk(p)
+        continue
+      }
+      let st
+      try {
+        st = fs.statSync(p)
+      } catch {
+        continue
+      }
+      if (!best || st.mtimeMs > best.mtimeMs) best = { file: p, mtimeMs: st.mtimeMs }
+    }
+  }
+  walk(dir)
+  return best
+}
+
+/**
+ * dist 新鲜度校验（纯函数，路径可注入以便单测）：
+ *   - `dist/pet.html` 不存在 → missing（根本没构建）
+ *   - `dist` 里最新文件早于 `src/renderer` 里最新文件 → stale（改了渲染层没重新构建）
+ * 为什么必须校验：时间线探针跑的是 dist 里的打包产物，拿旧 dist 测出来的数字与当前源码无关，
+ * 很容易把「旧版已经/尚未有 180ms」当成结论。
+ */
+export function checkDistFreshness({ distDir, srcDir } = {}) {
+  const petHtml = path.join(distDir, 'pet.html')
+  if (!fs.existsSync(petHtml)) {
+    return { ok: false, reason: 'missing', message: `[probe-timeline] 未找到 ${petHtml}（dist 没构建过）` }
+  }
+  const dist = newestFile(distDir)
+  const src = newestFile(srcDir)
+  if (dist && src && dist.mtimeMs < src.mtimeMs) {
+    return {
+      ok: false,
+      reason: 'stale',
+      distNewest: dist,
+      srcNewest: src,
+      message: '[probe-timeline] dist 过期：src/renderer 里有比 dist 更新的文件'
+        + `（${path.basename(src.file)} ${new Date(src.mtimeMs).toISOString()}`
+        + ` > ${path.basename(dist.file)} ${new Date(dist.mtimeMs).toISOString()}）`
+    }
+  }
+  return { ok: true, reason: null, distNewest: dist, srcNewest: src, message: '' }
+}
+
 /** 起一个探针模式 Electron，收齐 stdout/stderr；超时强杀 */
 function runElectron({ timeoutMs = 90000 } = {}) {
   return new Promise((resolve) => {
@@ -329,8 +389,14 @@ function printTail(text, limit = 20) {
 }
 
 async function main() {
-  if (!fs.existsSync(path.join(ROOT, 'dist', 'pet.html'))) {
-    console.error('[probe-timeline] 未找到 dist/pet.html，请先运行 npm run build')
+  // 先确认 dist 是当前源码构建出来的：否则测的是旧产物，数字与结论都不可信
+  const freshness = checkDistFreshness({
+    distDir: path.join(ROOT, 'dist'),
+    srcDir: path.join(ROOT, 'src', 'renderer')
+  })
+  if (!freshness.ok) {
+    console.error(freshness.message)
+    console.error('[probe-timeline] 请先运行 npm run build 再重跑探针')
     process.exit(1)
   }
 

@@ -515,7 +515,7 @@ test('诊断日志：VLLM_PET_DEBUG_HOVER 打开时输出状态源与清状态�
   assert.match(all, /调用栈/, '清状态必须带调用栈')
 })
 
-test('阶段 0 诊断字段：时间戳 / 矩形四边 / 代次 / 合并窗 count,dirty,inFlight / 清状态原因', async () => {
+test('阶段 0 诊断字段：时间戳 / 矩形四边 / 代次 / 合并窗 count,dropped,inFlight / 清状态原因', async () => {
   const { pet, container, doc } = loadPet({ boxes: BOXES })
   const lines = []
   pet.onDebug = (m) => lines.push(m)
