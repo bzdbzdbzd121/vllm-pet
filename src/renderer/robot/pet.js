@@ -16,6 +16,11 @@ const CELEBRATE_MS = 950
  * 合并成一次确认；窗内若收到有效 move，pending 的结果直接作废（见 _setHovering 的代次递增）。
  */
 const LEAVE_VERIFY_COALESCE_MS = 100
+/**
+ * 窗尾补发在「确认一直在飞」时的最大顺延次数（每个 100ms 窗一次）：
+ * 确认正常 1~2ms 就结算，这个上限只为防止 IPC 悬挂时定时器链无限循环。
+ */
+const LEAVE_VERIFY_MAX_RETRIES = 5
 
 /* ---------------- 阶段 0 取证用的日志格式化（只在 VLLM_PET_DEBUG_HOVER=1 时被调用） ---------------- */
 /** 事件时间戳（DOMHighResTimeStamp）→ 一位小数的毫秒文本；缺失/非法给 '-' */
@@ -79,11 +84,9 @@ export class PetView {
     this.onDebug = null // 由入口注入：诊断日志通道（VLLM_PET_DEBUG_HOVER=1 才有）
     this._debugHover = false
     this._leaveSeq = 0
-    // { at, count, dropped, inFlight, token }：合并窗内最近一次离开确认（≤100ms 短路）。
-    // 阶段 0 起多记 dropped/inFlight/token 三个**只用于日志**的字段：dropped = 被窗丢弃且不补发的 leave 条数，
-    // 结算时把 inFlight 置 false，好让现场日志能读出「窗内丢了几条 + 是否还有在飞确认」。判定只看 at/count。
-    this._leaveVerify = null
-    this._leaveVerifyToken = 0
+    // 合并窗状态（懒创建，单例可变对象）：{ at, count, dropped, dirty, inFlight, retries, timer, epoch }
+    // at = 上次发起时刻（窗基准）；dirty = 有被吞掉的 leave 待窗尾补发；epoch = 新一轮代次。
+    this._leaveFlush = null
 
     this.stage = document.createElement('div')
     this.stage.className = 'pet-stage st-idle'
@@ -236,7 +239,7 @@ export class PetView {
     this.stage.style.setProperty('--hover-opacity', String(opacity))
     this.stage.classList.toggle('hover-fade-enabled', enabled)
     // 关闭时一并清掉锁存，否则「关→开」会把关闭前的悬停状态带回来
-    if (!enabled) this.clearHoverFade('fade-disabled')
+    if (!enabled) this.clearHoverState('fade-disabled')
   }
 
   /**
@@ -389,7 +392,7 @@ export class PetView {
     if (next === this._clickThroughHover) return
     this._clickThroughHover = next
     this._leaveSeq += 1 // 会话切换后，旧的「离开确认」结果作废
-    this._leaveVerify = null
+    this._clearLeaveFlush() // 在飞结果作废 + 取消补发 + 丢 dirty（单一清理出口）
     this._dbg(`mode: clickThroughHover=${next} seq=${this._leaveSeq}`)
     if (next) {
       this._systemEventReported = false // 新会话：事件源可以再上报一次存活证明
@@ -519,65 +522,192 @@ export class PetView {
     this._verifyLeave(kind, e)
   }
 
-  /** 穿透会话的离开确认：主进程单次采样，报告「不在窗口内/未知」才复位 */
+  /**
+   * 穿透会话的离开确认（阶段 2 / D2）：
+   * - **前沿立即**：合并窗外（或首条）leave 立刻发起确认 —— 干净的离开零附加延迟；
+   * - **窗尾补发**：合并窗内被丢弃的 leave 记成 dirty，等窗尾（或在飞结算后）补发一次，
+   *   保证「最后一次离开必有裁决」（I2），而不是像改前那样被永久吞掉；
+   * - 补发把 at 重置为当前时刻 → 稳态风暴仍是 ≤1 次确认/100ms，IPC 与改前持平。
+   */
   _verifyLeave(kind, e) {
-    // 100ms 合并：leave 风暴（Windows 停顿即补发）只发起一次确认，避免放大 IPC 与采样次数。
-    // 合并掉的那几次不会漏清状态：正在飞的那次确认若判到窗外照样会清。
-    const nowMs = Date.now()
-    if (this._leaveVerify && nowMs - this._leaveVerify.at < LEAVE_VERIFY_COALESCE_MS) {
-      this._leaveVerify.count += 1
-      // 阶段 0 取证：dropped = 本窗内被丢弃、不补发的 leave 条数（阶段 2 的窗尾补发信号；今天只观察）。
-      this._leaveVerify.dropped += 1
-      this._dbgLazy(() => `leave-verify(${kind}) 合并（${nowMs - this._leaveVerify.at}ms 内第 ${this._leaveVerify.count} 次）`
-        + ` ts=${fmtTs(e?.timeStamp)} seq=${this._leaveSeq} count=${this._leaveVerify.count}`
-        + ` dropped=${this._leaveVerify.dropped} inFlight=${this._leaveVerify.inFlight}`)
+    const nowMs = this._now()
+    const st = this._leaveState()
+    if (nowMs - st.at < LEAVE_VERIFY_COALESCE_MS) {
+      st.count += 1
+      st.dropped += 1
+      st.dirty = true // 这条 leave 必须被某次确认覆盖（前沿错过它，窗尾补发负责）
+      this._dbgLazy(() => `leave-verify(${kind}) 合并（${Math.round(nowMs - st.at)}ms 内第 ${st.count} 次）`
+        + ` ts=${fmtTs(e?.timeStamp)} seq=${this._leaveSeq} epoch=${st.epoch} count=${st.count}`
+        + ` dropped=${st.dropped} dirty=${st.dirty} inFlight=${st.inFlight}`)
+      this._scheduleLeaveFlush(st.at + LEAVE_VERIFY_COALESCE_MS - nowMs)
       return
     }
+    this._fireLeaveVerify(kind, e)
+  }
+
+  /** 真正发一次确认（会重置窗基准 at）；fail-closed 分支与代次检查原样保留 */
+  _fireLeaveVerify(kind, e) {
+    const st = this._leaveState()
+    const epoch = ++st.epoch // 新一轮：上一轮的在飞结果从此不再碰状态
+    st.at = this._now()
+    st.count = 1
+    st.dropped = 0
+    st.dirty = false
+    st.retries = 0
+    st.inFlight = true
     const seq = ++this._leaveSeq
-    const clear = (why) => {
-      if (seq !== this._leaveSeq) return // 期间会话/确认已更新，旧结果作废
-      this.clearHoverFade(why)
-    }
     let pending
     try {
       pending = this.onVerifyLeave?.()
     } catch {
-      clear(`${kind}-verify-error`)
+      st.inFlight = false
+      if (seq === this._leaveSeq) this.clearHoverFade(`${kind}-verify-error`)
       return
     }
     if (!pending || typeof pending.then !== 'function') {
-      clear(`${kind}-unverifiable`)
+      st.inFlight = false
+      if (seq === this._leaveSeq) this.clearHoverFade(`${kind}-unverifiable`)
       return
     }
-    const token = ++this._leaveVerifyToken
-    this._leaveVerify = { at: nowMs, count: 1, dropped: 0, inFlight: true, token }
-    this._dbgLazy(() => `leave-verify(${kind}) → 询问主进程 ts=${fmtTs(e?.timeStamp)} seq=${seq}`
-      + ` count=1 dropped=0 inFlight=true`)
+    this._dbgLazy(() => `leave-verify(${kind}) → 询问主进程 ts=${fmtTs(e?.timeStamp)} seq=${seq} epoch=${epoch}`
+      + ` count=1 dropped=0 dirty=false inFlight=true`)
     pending.then(
       (state) => {
-        this._markLeaveSettled(token)
-        if (seq !== this._leaveSeq) return
-        if (!state || !state.clickThrough) { clear(`${kind}-session-ended`); return }
-        if (!state.cursor) { clear(`${kind}-outside`); return }
-        this._dbgLazy(() => `leave-verify(${kind}) → 主进程确认光标仍在窗口内，保持淡化`
-          + ` seq=${this._leaveSeq} count=${this._leaveVerify?.count ?? 0}`
-          + ` dropped=${this._leaveVerify?.dropped ?? 0} inFlight=${this._leaveVerify?.inFlight ?? false}`)
+        if (st.epoch !== epoch) return // 已被新一轮/会话切换替代：一律不碰状态
+        st.inFlight = false
+        const dirty = st.dirty
+        // 先按本轮裁决结算（代次未变才生效：期间有有效 move 时这条结果作废），
+        // **再**处理被吞掉的 leave —— 顺序不能反：补发会自增代次，先发会把本轮有效裁决作废。
+        if (seq === this._leaveSeq) {
+          this._dbgLazy(() => `leave-verify(${kind}) 结算 seq=${this._leaveSeq} epoch=${epoch}`
+            + ` count=${st.count} dropped=${st.dropped} dirty=${st.dirty} inFlight=false`)
+          this._applyLeaveVerdict(kind, state)
+        }
+        if (dirty) this._flushLeaveNow() // 窗内还有没被覆盖的离开 → 立刻补发（取消窗尾定时器）
       },
       () => {
-        this._markLeaveSettled(token)
-        clear(`${kind}-verify-failed`)
+        if (st.epoch !== epoch) return
+        st.inFlight = false
+        // fail-closed 已经清状态：不再补发，也不留 residue（后续 leave 照常能确认）
+        st.dirty = false
+        this._cancelLeaveTimer()
+        if (seq === this._leaveSeq) this.clearHoverFade(`${kind}-verify-failed`)
       }
     )
   }
 
   /**
-   * 阶段 0 取证：把「在飞确认」标记为已结算。**只写日志字段**，不参与任何判定
-   * （判定只看 `_leaveVerify.at` 的合并窗与 `_leaveSeq` 的代次）。
-   * token 不匹配说明这条确认已被会话切换/新确认取代，不该改状态。
+   * 窗尾补发：幂等地挂一个定时器，到期时若还有 dirty 就再发一次确认。
+   * 在飞时按窗长顺延（最多 LEAVE_VERIFY_MAX_RETRIES 次，避免确认一直不结算时定时器链无限循环）。
+   * 单一出口 `_clearLeaveFlush()` 负责清掉它（会话切换/关功能/锁屏）。
    */
-  _markLeaveSettled(token) {
-    if (!this._leaveVerify || this._leaveVerify.token !== token) return
-    this._leaveVerify.inFlight = false
+  _scheduleLeaveFlush(delayMs) {
+    const st = this._leaveState()
+    if (st.timer) return // 幂等：同一时刻只挂一个
+    st.timer = this._setTimeout(() => {
+      st.timer = 0
+      if (!this._clickThroughHover) return // 会话已退出：不再确认
+      if (st.inFlight) {
+        if (st.retries >= LEAVE_VERIFY_MAX_RETRIES) {
+          this._dbgLazy(() => `leave-verify 补发放弃：在飞确认连续 ${st.retries} 次未结算 epoch=${st.epoch}`)
+          return
+        }
+        st.retries += 1
+        this._scheduleLeaveFlush(LEAVE_VERIFY_COALESCE_MS)
+        return
+      }
+      if (!st.dirty) return
+      this._fireLeaveVerify('pointerleave')
+    }, Math.max(0, delayMs))
+  }
+
+  /**
+   * 结算时的立即补发：取消已挂的窗尾定时器，改成立刻再发一次。
+   * 只在「确认已结算 + 还有被吞的 leave」时调用 —— 否则（在飞/无 dirty）什么都不做。
+   */
+  _flushLeaveNow() {
+    const st = this._leaveState()
+    if (st.inFlight || !st.dirty) return
+    this._cancelLeaveTimer()
+    this._fireLeaveVerify('pointerleave')
+  }
+
+  _cancelLeaveTimer() {
+    const st = this._leaveState()
+    if (st.timer) {
+      this._clearTimeout(st.timer)
+      st.timer = 0
+    }
+  }
+
+  /**
+   * 清掉离开确认的一切待办（在飞结果作废 + 取消补发 + 丢 dirty）。
+   * 只给「整体失效」的入口用：会话切换、关功能、锁屏/休眠。
+   * 普通指针离开只走 clearHoverFade —— 补发可能正是那个漏掉的离开所依赖的。
+   */
+  _clearLeaveFlush() {
+    const st = this._leaveState()
+    st.epoch += 1
+    st.inFlight = false
+    st.dirty = false
+    st.dropped = 0
+    st.retries = 0
+    // 新会话不得继承旧合并窗：否则重入后的第一条 leave 可能被上一会话的窗吞掉
+    st.at = -Infinity
+    this._cancelLeaveTimer()
+  }
+
+  /** 清状态 + 清掉离开确认的待办（供会话结束/关功能/锁屏这类整体失效入口调用） */
+  clearHoverState(reason = '') {
+    this._clearLeaveFlush()
+    this.clearHoverFade(reason)
+  }
+
+  /**
+   * 裁决按**矩形**和解（D3）：主进程只回答「光标在不在窗口内」，在不在命中矩形内必须本地判。
+   * 归一化坐标与 DIP/页面缩放无关，正好避开换算问题；判定复用 containsPoint，不新造几何。
+   */
+  _applyLeaveVerdict(kind, state) {
+    if (!state || !state.clickThrough) {
+      this.clearHoverFade(`${kind}-session-ended`)
+      return
+    }
+    if (!state.cursor) {
+      this.clearHoverFade(`${kind}-outside`)
+      return
+    }
+    const nx = Number(state.cursor.nx)
+    const ny = Number(state.cursor.ny)
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+      this.clearHoverFade(`${kind}-outside`)
+      return
+    }
+    const box = this.container?.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 }
+    const x = box.left + nx * box.width
+    const y = box.top + ny * box.height
+    if (!containsPoint(this.getHoverRect(), x, y)) {
+      this.clearHoverFade(`${kind}-in-window-outside-rect`)
+      return
+    }
+    // 明确仍在矩形内 → 保持（幂等；不改代次，避免把后续裁决作废）
+    this._setHovering(true, 'verify')
+  }
+
+  /** 离开确认的合并窗状态：**单例可变对象**（不重新赋值，避免在飞回调持有旧对象造成双补发） */
+  _leaveState() {
+    if (!this._leaveFlush) {
+      this._leaveFlush = {
+        at: -Infinity, // 上次**发起**时刻（合并窗基准）
+        count: 0, // 本窗内 leave 条数（含被吞的）
+        dropped: 0, // 本窗内被丢弃且不补发的历史条数（阶段 0 起的现场日志字段）
+        dirty: false, // 有被吞掉的 leave 待补发
+        inFlight: false,
+        retries: 0,
+        timer: 0,
+        epoch: 0
+      }
+    }
+    return this._leaveFlush
   }
 
   _applyBobDuration() {

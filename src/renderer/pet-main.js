@@ -94,7 +94,7 @@ async function boot() {
   bridge?.onPowerPause?.((paused) => {
     pet.stage.classList.toggle('power-paused', !!paused)
     // 锁屏/休眠时清掉悬停锁存：恢复后不会残留「一直淡化」
-    if (paused) pet.clearHoverFade('power-pause')
+    if (paused) pet.clearHoverState('power-pause')
   })
 
   // 浏览器 Mock 模式下未配置地址时自动弹出内嵌面板（桌面版由主进程打开设置窗口）
