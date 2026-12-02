@@ -50,12 +50,19 @@ function splitShadow(svgText) {
 export class PetView {
   /**
    * @param {HTMLElement} container 挂载点
-   * @param {{ skin: object, scale?: number }} opts
+   * @param {{ skin: object, scale?: number, now?: () => number,
+   *           setTimeout?: (fn: Function, ms: number) => unknown, clearTimeout?: (h: unknown) => void }} opts
+   *   `now`/`setTimeout`/`clearTimeout` 可注入：测试用假时钟推进 100ms 合并窗与窗尾补发。
+   *   生产默认用单调时钟 `performance.now()`（`Date.now()` 在系统时间跳变时会把窗算错）。
    */
-  constructor(container, { skin, scale = 1 } = {}) {
+  constructor(container, { skin, scale = 1, now, setTimeout: setTimer, clearTimeout: clearTimer } = {}) {
     if (!skin) throw new Error('PetView 需要 skin')
     this.skin = skin
     this.container = container
+    // 时钟/定时器：注入优先，否则用全局。只比较**差值**，所以单调时钟即可。
+    this._now = typeof now === 'function' ? now : () => (globalThis.performance?.now?.() ?? Date.now())
+    this._setTimeout = typeof setTimer === 'function' ? setTimer : (fn, ms) => setTimeout(fn, ms)
+    this._clearTimeout = typeof clearTimer === 'function' ? clearTimer : (h) => clearTimeout(h)
     this.state = 'idle'
     this._celebrateTimer = 0
     this._scale = 1

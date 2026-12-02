@@ -51,7 +51,7 @@ function makeEl({ rect: r = rect(0, 0, 0, 0), textContent = '' } = {}) {
   return el
 }
 
-function loadPet({ boxes: sharedBoxes = {}, showStatus = true, statusText = '空闲中', warn = () => {} } = {}) {
+function loadPet({ boxes: sharedBoxes = {}, showStatus = true, statusText = '空闲中', warn = () => {}, clock = null } = {}) {
   // 浅拷贝：用例会平移几何（模拟滚动），不能污染共享的 BOXES
   const boxes = { ...sharedBoxes }
   const handlers = new Map()
@@ -112,7 +112,12 @@ function loadPet({ boxes: sharedBoxes = {}, showStatus = true, statusText = '空
   sandbox.containsPoint = containsPoint
   const PetView = vm.runInNewContext(`${src}\n;PetView`, sandbox)
 
-  const pet = new PetView(container, { skin: { robotSvg: '<svg/>' }, scale: boxes.scale || 1 })
+  const pet = new PetView(container, {
+    skin: { robotSvg: '<svg/>' },
+    scale: boxes.scale || 1,
+    // 假时钟（可选）：合并窗与窗尾补发都靠它推进，用例不断真实等待
+    ...(clock ? { now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout } : {})
+  })
   // 用可配置的几何替换构造函数里创建的元素（构造函数只负责结构，几何由测试给）
   pet.scaleWrap.getBoundingClientRect = () => boxes.scaleBox || boxes.container || rect(0, 0, 240, 280)
   const baseQuery = pet.stage.querySelector.bind(pet.stage)
@@ -138,6 +143,42 @@ function loadPet({ boxes: sharedBoxes = {}, showStatus = true, statusText = '空
 
 const pointer = (x, y, target = { closest: () => null }) => ({ clientX: x, clientY: y, target })
 const onPanel = (x, y) => ({ clientX: x, clientY: y, target: { closest: (sel) => (sel === '.pet-settings' ? {} : null) } })
+
+/**
+ * 假时钟 + 假定时器：`advance(ms)` 按到期顺序执行回调（同刻按登记顺序）。
+ * 用来在不真实等待的情况下推进 100ms 合并窗、窗尾补发与复核定时间隔。
+ */
+function makeClock(start = 1000) {
+  let now = start
+  let nextId = 0
+  const timers = new Map()
+  return {
+    now: () => now,
+    setTimeout: (fn, ms) => {
+      nextId += 1
+      timers.set(nextId, { fn, at: now + Math.max(0, Number(ms) || 0) })
+      return nextId
+    },
+    clearTimeout: (handle) => { timers.delete(handle) },
+    advance(ms) {
+      const target = now + ms
+      for (;;) {
+        const due = [...timers.entries()]
+          .filter(([, t]) => t.at <= target)
+          .sort((a, b) => a[1].at - b[1].at || a[0] - b[0])[0]
+        if (!due) break
+        const [id, t] = due
+        timers.delete(id)
+        now = t.at
+        t.fn()
+      }
+      now = target
+    },
+    pending: () => timers.size
+  }
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 0))
 
 const BOXES = {
   container: rect(0, 0, 240, 280),
@@ -844,4 +885,23 @@ test('pet.js：不再有 .r-hover 告警与「换肤清状态」的旧逻辑', (
   assert.doesNotMatch(src, /_warnIfNoHitRegion/, '缺分组不再告警（矩形兜底）')
   assert.doesNotMatch(src, /皮肤缺少 \.r-hover/, '旧告警文案必须删除')
   assert.doesNotMatch(src, /style\.opacity\s*=/, '不得写行内不透明度')
+})
+
+/* ---------------- 可测性：时钟与定时器可注入（阶段 2 的 100ms 窗靠它推进） ---------------- */
+
+test('PetView 时钟注入：注入的 now/定时器被使用；未注入时回落到全局时钟', () => {
+  const clock = makeClock(5000)
+  const injected = loadPet({ boxes: BOXES, clock })
+  assert.equal(injected.pet._now(), 5000, '注入的 now 必须被使用')
+  clock.advance(25)
+  assert.equal(injected.pet._now(), 5025, '推进假时钟必须反映到 _now()')
+
+  const handle = injected.pet._setTimeout(() => {}, 30)
+  assert.equal(clock.pending(), 1, '注入的 setTimeout 必须被使用（假时钟看得到）')
+  injected.pet._clearTimeout(handle)
+  assert.equal(clock.pending(), 0, '注入的 clearTimeout 必须生效')
+
+  const real = loadPet({ boxes: BOXES })
+  assert.equal(typeof real.pet._now(), 'number', '默认必须有可用时钟')
+  assert.notEqual(real.pet._now(), undefined)
 })
