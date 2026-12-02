@@ -241,6 +241,36 @@ test('灵敏度守卫：场景没真的变淡时一律判红，绝不允许假�
   assert.match(still.detail, /未进入淡化态/)
 })
 
+test('judge：必备场景在场但 ok===null（assert 关闭）→ 归入 unjudged 并判失败', () => {
+  const scenarios = greenScenarios().map((s) => (s.scenario === 'E1dim'
+    ? { ...s, meta: { ...s.meta, assert: false } }
+    : s))
+  const verdict = judge({ code: 0, scenarios })
+  assert.equal(verdict.ok, false, 'present 但没被判定不能算通过')
+  assert.deepEqual(verdict.missing, [], '场景是在场的，不属于 missing')
+  assert.deepEqual(verdict.unjudged, ['E1dim'])
+  assert.match(formatJudge(verdict), /必备场景未被判定：E1dim/)
+  assert.match(formatJudge(verdict), /未判定 E1dim/)
+})
+
+test('judge：必备场景丢了 meta.kind（被当跳过）→ 同样判失败', () => {
+  const scenarios = greenScenarios().map((s) => (s.scenario === 'E2' ? { ...s, meta: {} } : s))
+  const verdict = judge({ code: 0, scenarios })
+  assert.equal(verdict.ok, false, 'kind 丢失 → evaluateScenario 归为跳过 → ok=null')
+  assert.deepEqual(verdict.unjudged, ['E2'])
+  assert.equal(verdict.exitCode, 1)
+})
+
+test('judge：三个必备场景全部真通过才算绿（present≠通过）', () => {
+  // 把 E3 也改成未判定：三个都 unjudged → 依旧必须失败
+  const scenarios = greenScenarios().map((s) => (s.scenario === 'E3' ? { ...s, meta: { kind: 'skip', assert: false } } : s))
+  const verdict = judge({ code: 0, scenarios })
+  assert.equal(verdict.ok, false)
+  assert.deepEqual(verdict.unjudged, ['E3'])
+  // 而真绿色的那套必须还是绿（防止改严后误伤）
+  assert.equal(judge({ code: 0, scenarios: greenScenarios() }).ok, true)
+})
+
 test('minOpacity / dimFraction：给出「是否真的变淡」的直接证据', () => {
   const samples = [[0, 0.4], [16, 0.42], [32, 1], [48, 0.9]]
   assert.equal(minOpacity(samples), 0.4)
@@ -283,7 +313,7 @@ test('E2：改前整段淡化平台判红；阶段 1 之后无平台且停手回
   assert.equal(post.ok, true, '阶段 1 之后必须判绿')
 })
 
-test('E3：稳定淡化判绿；呼吸式抖动判红', () => {
+test('E3：稳定淡化判绿；呼吸式抖动判红；全段 0.95（没到位的淡化）也必须判红', () => {
   const steady = []
   for (let t = 0; t <= 3300; t += STEP) steady.push([t, 0.4])
   const ok = evaluateScenario({ scenario: 'E3', samples: steady, marks: [], meta: { kind: 'still', assert: true } })
@@ -294,6 +324,14 @@ test('E3：稳定淡化判绿；呼吸式抖动判红', () => {
   const bad = evaluateScenario({ scenario: 'E3', samples: breathing, marks: [], meta: { kind: 'still', assert: true } })
   assert.equal(bad.ok, false)
   assert.ok(bad.metrics.jitter > THRESHOLDS.jitterMax)
+
+  // 0.95 恒定：抖动是 0，但从未到 dimmedMax=0.9 以下 → 不得当成「稳定淡化」判绿
+  const halfDim = []
+  for (let t = 0; t <= 3300; t += STEP) halfDim.push([t, 0.95])
+  const half = evaluateScenario({ scenario: 'E3', samples: halfDim, marks: [], meta: { kind: 'still', assert: true } })
+  assert.equal(half.ok, false, '全段 0.95 必须判红（灵敏度守卫用 dimmedMax）')
+  assert.equal(half.metrics.dimFraction, 0, '0.95 不在 <0.9 的范围内')
+  assert.match(half.detail, /未进入淡化态/)
 })
 
 test('E4：跳过场景不参与判定（不得把「没测到」当「通过」）', () => {

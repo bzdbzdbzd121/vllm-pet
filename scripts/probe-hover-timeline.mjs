@@ -136,7 +136,10 @@ export function minOpacity(samples) {
   return list.length ? Math.min(...list) : null
 }
 
-/** 淡化样本占比：opacity < 0.99 的点占比（「一直不透明」不能当成「稳定淡化」） */
+/**
+ * 淡化样本占比：opacity < opaque 的点占比。
+ * 灵敏度守卫请传 `dimmedMax`（0.9）：用默认的 0.99 会把「0.95 这种没到位的读数」当成已淡化。
+ */
 export function dimFraction(samples, opaque = THRESHOLDS.opaque) {
   const list = (samples || []).filter((s) => Number.isFinite(s[1]))
   if (!list.length) return null
@@ -197,7 +200,8 @@ export function evaluateScenario(scenario, thresholds = THRESHOLDS) {
 
   if (kind === 'still') {
     const jitter = maxJitter(samples, thresholds.jitterStepMs)
-    const dimmed = dimFraction(samples)
+    // 口径必须是 dimmedMax（0.9）而不是 opaque（0.99）：全段 0.95 的“没到位的淡化”不能被当成淡化态
+    const dimmed = dimFraction(samples, thresholds.dimmedMax)
     // 灵敏度守卫：「一直不透明」的抖动也是 0，不能因此判绿
     const sawDim = dimmed !== null && dimmed >= 0.5
     const ok = meta.assert ? sawDim && jitter !== null && jitter <= thresholds.jitterMax : null
@@ -224,29 +228,43 @@ export function formatReport(results) {
 }
 
 /**
- * 总判定（纯函数）：子进程退出码 + 必备场景齐全 + 逐场景结果，三者全绿才算通过。
- * 之前只看出码/只看逐场景都是错的：探针进程崩了仍可能打出一半数据（假绿），
- * 缺场景时剩下的场景全绿也不代表验收条件满足。
+ * 总判定（纯函数）：子进程退出码 + 必备场景**真的被判为通过**，两者全绿才算通过。
+ * 三类假绿都要堵住：
+ *   1. 探针进程崩了仍可能打出一半数据 → 看 code；
+ *   2. 必备场景缺失 → missing；
+ *   3. 必备场景在场但 ok===null（assert:false / meta.kind 丢失被当跳过）→ unjudged，
+ *      不能因为“行里有这个场景名”就算它通过。
  */
 export function judge({ code, scenarios } = {}, thresholds = THRESHOLDS) {
   const list = Array.isArray(scenarios) ? scenarios : []
   const results = evaluateAll(list, thresholds)
-  const present = new Set(list.map((s) => s?.scenario))
-  const missing = REQUIRED_SCENARIOS.filter((id) => !present.has(id))
+  const byName = new Map(results.map((r) => [r.scenario, r]))
+  const missing = REQUIRED_SCENARIOS.filter((id) => !byName.has(id))
+  // 必备场景「在场但没被判定」（ok===null）= 未判定，同样算失败；判红由 failed 负责
+  const unjudged = REQUIRED_SCENARIOS.filter((id) => byName.has(id) && byName.get(id).ok === null)
   const failed = results.filter((r) => r.ok === false).map((r) => r.scenario)
   const processFailed = code !== 0
-  const ok = !processFailed && missing.length === 0 && failed.length === 0
-  return { ok, exitCode: ok ? 0 : 1, processFailed, missing, failed, results }
+  const ok = !processFailed && missing.length === 0 && unjudged.length === 0 && failed.length === 0
+  return { ok, exitCode: ok ? 0 : 1, processFailed, missing, unjudged, failed, results }
 }
 
-/** 总判定的文本：逐场景表 + 缺场景/进程异常/退出码 */
+/** 总判定的文本：逐场景表 + 缺场景/未判定/进程异常/退出码 */
 export function formatJudge(verdict) {
   const lines = [formatReport(verdict.results || [])]
   if (verdict.missing?.length) lines.push(`[probe-timeline] 缺必备场景：${verdict.missing.join(', ')}（缺任何一项都不能判绿）`)
+  if (verdict.unjudged?.length) {
+    lines.push(`[probe-timeline] 必备场景未被判定：${verdict.unjudged.join(', ')}`
+      + '（ok=null：assert 关闭或 meta.kind 丢失，不能算通过）')
+  }
   if (verdict.processFailed) lines.push('[probe-timeline] 子进程退出码非 0：探针异常结束，结果不可信')
   lines.push(verdict.ok
-    ? '[probe-timeline] 结论：必备场景齐全、逐项通过、进程正常 → 退出码 0'
-    : `[probe-timeline] 结论：未通过（${[...(verdict.processFailed ? ['进程异常'] : []), ...(verdict.missing?.length ? [`缺 ${verdict.missing.join('/')}`] : []), ...(verdict.failed?.length ? [`判红 ${verdict.failed.join('/')}`] : [])].join('，')}）→ 退出码 ${verdict.exitCode}`)
+    ? '[probe-timeline] 结论：必备场景齐全且逐项通过、进程正常 → 退出码 0'
+    : `[probe-timeline] 结论：未通过（${[
+      ...(verdict.processFailed ? ['进程异常'] : []),
+      ...(verdict.missing?.length ? [`缺 ${verdict.missing.join('/')}`] : []),
+      ...(verdict.unjudged?.length ? [`未判定 ${verdict.unjudged.join('/')}`] : []),
+      ...(verdict.failed?.length ? [`判红 ${verdict.failed.join('/')}`] : [])
+    ].join('，')}）→ 退出码 ${verdict.exitCode}`)
   return lines.join('\n')
 }
 
