@@ -414,6 +414,10 @@ export class PetView {
    */
   setExternalCursor(payload) {
     if (!this._clickThroughHover) return false
+    // 跨来源仲裁：主进程的光标采样比「离开确认」更新 —— 它一到，在飞的裁决与待补发一律作废。
+    // 否则会出现双向竞态：external 已判「窗外」清掉淡化，旧裁决（矩形内）回来又点亮；
+    // 或 external 已判「矩形内」，旧裁决（窗外）回来把它清掉。
+    this._clearLeaveFlush()
     const nx = Number(payload?.nx)
     const ny = Number(payload?.ny)
     if (!payload || !Number.isFinite(nx) || !Number.isFinite(ny)) {
@@ -535,7 +539,7 @@ export class PetView {
     if (nowMs - st.at < LEAVE_VERIFY_COALESCE_MS) {
       st.count += 1
       st.dropped += 1
-      st.dirty = true // 这条 leave 必须被某次确认覆盖（前沿错过它，窗尾补发负责）
+      st.dirty = true // 这条 leave 必须被某次确认覆盖（前沿已错过它，由补发负责）
       this._dbgLazy(() => `leave-verify(${kind}) 合并（${Math.round(nowMs - st.at)}ms 内第 ${st.count} 次）`
         + ` ts=${fmtTs(e?.timeStamp)} seq=${this._leaveSeq} epoch=${st.epoch} count=${st.count}`
         + ` dropped=${st.dropped} dirty=${st.dirty} inFlight=${st.inFlight}`)
@@ -622,12 +626,20 @@ export class PetView {
   }
 
   /**
-   * 结算时的立即补发：取消已挂的窗尾定时器，改成立刻再发一次。
-   * 只在「确认已结算 + 还有被吞的 leave」时调用 —— 否则（在飞/无 dirty）什么都不做。
+   * 结算后的补发。**必须受 100ms 窗下限约束**：IPC 慢于窗长时（结算时窗内已经有新 leave），
+   * 若在这里无条件立刻再发，风暴期就退化成「按 leave 频率发 IPC」（实测 5ms 风暴 ≈100~180 次/秒，
+   * 与「≤1 次/100ms」的承诺相反）。
+   * - 窗还没过完 → 交给窗尾定时器（已挂则幂等返回），终态最多晚一个窗；
+   * - 窗已经过完（在飞确认跨过了窗尾）→ 取消顺延的定时器，立刻补发，把尾巴切掉。
    */
   _flushLeaveNow() {
     const st = this._leaveState()
     if (st.inFlight || !st.dirty) return
+    const wait = st.at + LEAVE_VERIFY_COALESCE_MS - this._now()
+    if (wait > 0) {
+      this._scheduleLeaveFlush(wait)
+      return
+    }
     this._cancelLeaveTimer()
     this._fireLeaveVerify('pointerleave')
   }
@@ -650,6 +662,7 @@ export class PetView {
     st.epoch += 1
     st.inFlight = false
     st.dirty = false
+    st.count = 0
     st.dropped = 0
     st.retries = 0
     // 新会话不得继承旧合并窗：否则重入后的第一条 leave 可能被上一会话的窗吞掉
@@ -679,7 +692,8 @@ export class PetView {
     const nx = Number(state.cursor.nx)
     const ny = Number(state.cursor.ny)
     if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
-      this.clearHoverFade(`${kind}-outside`)
+      // 坐标非法（主进程/字段异常）：与「明确在窗外」区分开，便于现场判读
+      this.clearHoverFade(`${kind}-outside-invalid`)
       return
     }
     const box = this.container?.getBoundingClientRect?.() || { left: 0, top: 0, width: 0, height: 0 }
@@ -699,7 +713,7 @@ export class PetView {
       this._leaveFlush = {
         at: -Infinity, // 上次**发起**时刻（合并窗基准）
         count: 0, // 本窗内 leave 条数（含被吞的）
-        dropped: 0, // 本窗内被丢弃且不补发的历史条数（阶段 0 起的现场日志字段）
+        dropped: 0, // 本窗内被合并的 leave 条数（由补发覆盖，现场日志字段）
         dirty: false, // 有被吞掉的 leave 待补发
         inFlight: false,
         retries: 0,

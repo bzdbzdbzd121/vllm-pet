@@ -549,7 +549,7 @@ test('U2 穿透：同上但裁决在矩形内 → 仍淡化、确认 2 次（不
   assert.equal(isHovering(pet), true, '裁决在矩形内 → 保持淡化')
 })
 
-test('U3b 穿透：确认在飞时又来一条 leave（dirty）→ 结算后立刻补发，不必等到窗尾', async () => {
+test('U3b 穿透：在飞时又来一条 leave（dirty）→ 结算后不早于窗尾补发（IPC 下限）', async () => {
   const clock = makeClock()
   const { pet, container, calls } = clickThroughPet({ clock })
   const pending = []
@@ -559,14 +559,31 @@ test('U3b 穿透：确认在飞时又来一条 leave（dirty）→ 结算后立�
   assert.equal(calls.length, 1)
   assert.equal(pet._leaveState().dirty, true)
   assert.equal(clock.pending(), 1, '窗尾定时器已挂')
-  pending.shift()({ clickThrough: true, cursor: null }) // 第一轮结算：窗外
+  pending.shift()({ clickThrough: true, cursor: null }) // 结算（窗还没过完）
   await flush()
-  assert.equal(calls.length, 2, '必须在结算后立刻补发（不推进时钟）')
-  assert.equal(clock.pending(), 0, '窗尾定时器必须已被取消（同一时刻只有一个补发点）')
-  assert.equal(isHovering(pet), false, '第一轮裁决为窗外 → 复位')
-  pending.shift()?.({ clickThrough: true, cursor: null })
+  assert.equal(calls.length, 1, '结算不得立刻再发：否则风暴期等于按 leave 频率发 IPC')
+  assert.equal(isHovering(pet), false, '本轮裁决为窗外 → 已复位（终态最多晚一个窗）')
+  clock.advance(100)
+  assert.equal(calls.length, 2, '窗尾必须补发（被吞的 leave 仍有人负责）')
+  assert.equal(clock.pending(), 0)
+  assert.equal(isHovering(pet), false)
+})
+
+test('补发下限的另一面：在飞确认跨过窗尾仍未结算 → 结算后立刻补发（不再多等一个窗）', async () => {
+  const clock = makeClock()
+  const { pet, container, calls } = clickThroughPet({ clock })
+  const pending = []
+  pet.onVerifyLeave = () => { calls.push('ok'); return new Promise((r) => { pending.push(r) }) }
+  container.dispatch('pointerleave', {}) // 前沿确认（在飞）
+  container.dispatch('pointerleave', {}) // 合并 → dirty
+  clock.advance(100) // 窗尾：在飞 → 顺延
+  assert.equal(calls.length, 1, '在飞未结算：窗尾不得发确认')
+  assert.equal(clock.pending(), 1, '必须顺延一个窗')
+  clock.advance(20)
+  pending.shift()({ clickThrough: true, cursor: null }) // 已过窗尾才结算
   await flush()
-  assert.equal(calls.length, 2, '补发已覆盖 dirty → 不得再多发')
+  assert.equal(calls.length, 2, '过了窗尾后结算 → 必须立刻补发（把顺延的尾巴切掉）')
+  assert.equal(clock.pending(), 0, '顺延的定时器必须被取消')
 })
 
 test('U4 穿透：已结算的窗仍可能吞下一条 leave → 必须重新确认（终态按新裁决）', async () => {
@@ -631,6 +648,61 @@ test('U9b 穿透：裁决坐标在矩形内 → 保持淡化（矩形和解的�
   assert.equal(isHovering(pet), true, 'x=120 y=140 在矩形 [36,5,204,280] 内 → 保持')
 })
 
+test('跨来源竞态：external-null 清掉后，旧的在飞裁决不得把淡化重新点亮', async () => {
+  const clock = makeClock()
+  const { pet, container, calls } = clickThroughPet({ clock })
+  let release
+  pet.onVerifyLeave = () => { calls.push('ok'); return new Promise((r) => { release = r }) }
+  container.dispatch('pointerleave', {}) // 在飞确认
+  pet.setExternalCursor(null) // 主进程推「不在窗口内」→ 清
+  assert.equal(isHovering(pet), false, 'external-null 必须立刻清')
+  release({ clickThrough: true, cursor: { nx: 0.5, ny: 0.5 } }) // 旧裁决：矩形内
+  await flush()
+  assert.equal(isHovering(pet), false, '旧的在飞裁决不得把 external-null 清掉的状态点亮')
+  clock.advance(500)
+  assert.equal(calls.length, 1, 'external 已经给出结论，不得再补发')
+})
+
+test('跨来源竞态（反向）：external 判为矩形内之后，旧的在飞裁决不得把它清掉', async () => {
+  const clock = makeClock()
+  const { pet, container } = clickThroughPet({ clock })
+  let release
+  pet.onVerifyLeave = () => new Promise((r) => { release = r })
+  container.dispatch('pointerleave', {}) // 在飞确认（结果将是「窗外」）
+  pet.setExternalCursor({ nx: 0.5, ny: 0.5 }) // 主进程推「在矩形内」→ 保持/点亮
+  assert.equal(isHovering(pet), true)
+  release({ clickThrough: true, cursor: null }) // 旧裁决：窗外
+  await flush()
+  assert.equal(isHovering(pet), true, '旧裁决不得清掉更新的 external 判定')
+})
+
+test('U9c 穿透：裁决坐标非有限值 → 复位，reason 用 -outside-invalid', async () => {
+  const { pet, container } = clickThroughPet({ verdicts: [{ clickThrough: true, cursor: { nx: 'x', ny: 0 } }] })
+  const lines = []
+  pet.onDebug = (m) => lines.push(m)
+  pet.setDebugHover(true)
+  container.dispatch('pointerleave', {})
+  await flush()
+  assert.equal(isHovering(pet), false, '非法坐标必须 fail-closed')
+  assert.ok(
+    lines.some((l) => /reason=pointerleave-outside-invalid/.test(l)),
+    `reason 必须区分非法坐标系，实际 ${lines.filter((l) => l.startsWith('clear')).join(' | ')}`
+  )
+})
+
+test('补发放弃：确认一直不结算 → 窗尾顺延最多 LEAVE_VERIFY_MAX_RETRIES 次后停止，不留定时器链', async () => {
+  const clock = makeClock()
+  const { pet, container, calls } = clickThroughPet({ clock })
+  pet.onVerifyLeave = () => { calls.push('ok'); return new Promise(() => {}) } // 永不结算
+  container.dispatch('pointerleave', {}) // 前沿确认（永久在飞）
+  container.dispatch('pointerleave', {}) // 合并 → dirty → 窗尾定时器
+  await flush()
+  assert.equal(calls.length, 1, '在飞未结算时不得发第二次确认')
+  clock.advance(5000)
+  assert.equal(calls.length, 1, '顺延到上限后必须放弃，不得再发')
+  assert.equal(clock.pending(), 0, '放弃后不得残留定时器（否则定时器链永久跑）')
+})
+
 test('U10 穿透：确认在飞时会话结束 → 旧结果作废，推进时钟不再发确认、不残留定时器', async () => {
   const clock = makeClock()
   const { pet, container, calls } = clickThroughPet({ clock })
@@ -689,6 +761,26 @@ test('移出后无后续事件：单次 leave 一次确认即复位，干净离�
   await flush()
   assert.equal(calls.length, 1, '干净离开不得补发')
   assert.equal(clock.pending(), 0)
+})
+
+test('IPC 上界（慢 IPC）：5ms 一条 leave、确认 10ms 才结算（结算时必有新 leave）→ 1s 内 ≤11 次', async () => {
+  const clock = makeClock()
+  const { pet, container, calls } = clickThroughPet({ clock })
+  let inflight = []
+  pet.onVerifyLeave = () => {
+    calls.push('ok')
+    // 慢 IPC：10ms 才回来 → 结算时窗内已经有新的 leave（dirty=true）
+    return new Promise((r) => { inflight.push({ release: r, dueAt: clock.now() + 10 }) })
+  }
+  for (let i = 0; i < 200; i += 1) {
+    container.dispatch('pointerleave', {})
+    clock.advance(5)
+    for (const item of inflight.filter((x) => x.dueAt <= clock.now())) item.release({ clickThrough: true, cursor: null })
+    inflight = inflight.filter((x) => x.dueAt > clock.now())
+    await flush()
+  }
+  assert.ok(calls.length <= 11, `慢 IPC 下确认次数必须 ≤11（≤1 次/100ms），实际 ${calls.length}`)
+  assert.ok(calls.length >= 9, `风暴期不得停止确认，实际 ${calls.length}`)
 })
 
 test('抖动：边界上来回 200ms（各 10ms）后停手 → 终态随最后一次裁决，确认次数受 100ms 窗约束', async () => {
@@ -790,7 +882,7 @@ test('阶段 0 诊断字段：时间戳 / 矩形四边 / 代次 / 合并窗 coun
   const mergeLine = lines.find((l) => /leave-verify\(pointercancel\) 合并/.test(l))
   assert.ok(mergeLine, '合并事件必须出现在日志里')
   assert.match(mergeLine, /count=2/)
-  assert.match(mergeLine, /dropped=1/, 'dropped 实读：窗内被丢弃且不补发的 leave 只有 1 条')
+  assert.match(mergeLine, /dropped=1/, 'dropped 实读：窗内被合并、由补发覆盖的 leave 只有 1 条')
   assert.match(mergeLine, /dirty=true/, 'dirty 实读：这条被吞的 leave 一定会被窗尾补发覆盖')
   assert.match(mergeLine, /inFlight=false/, '前一条确认已结算，此时无在飞确认')
   assert.match(mergeLine, /ts=2050/)
@@ -1085,6 +1177,11 @@ test('pet-main.js / preview-main.js：启动与配置变更各应用一次 hover
   assert.match(bodyOf(PET_MAIN, 'const applyConfig = async (saved) =>'), /pet\.setHoverFade\(saved\.hoverFade\)/)
   assert.equal((PREVIEW_MAIN.match(/pet\.setHoverFade\(/g) || []).length, 2)
   assert.match(bodyOf(PREVIEW_MAIN, 'onSaved: async (saved) =>'), /pet\.setHoverFade\(saved\.hoverFade\)/)
+})
+
+test('pet-main.js：power-pause 走 clearHoverState（连补发定时器一起清）', () => {
+  assert.match(PET_MAIN, /if \(paused\) pet\.clearHoverState\('power-pause'\)/, 'power-pause 必须清掉待补发（clearHoverState）')
+  assert.doesNotMatch(PET_MAIN, /clearHoverFade\('power-pause'\)/, '不得只清状态而留下补发定时器')
 })
 
 test('pet.js：不再有 .r-hover 告警与「换肤清状态」的旧逻辑', () => {
