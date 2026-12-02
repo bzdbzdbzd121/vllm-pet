@@ -436,12 +436,14 @@
 }
 
 /* 过渡写在「未触发时也成立」的规则上，否则离开悬停没有过渡可跑。
-   同时只有挂着这个 class 才启用过渡 —— 关闭开关时立即恢复，不做 180ms 等待。 */
+   同时只有挂着这个 class 才启用过渡 —— 关闭开关时立即恢复，不做过渡等待。 */
 .pet-stage.hover-fade-enabled .pet-scale,
 .pet-stage.hover-fade-enabled .pet-shadow,
 .pet-stage.hover-fade-enabled .pet-status-wrap {
-  /* 离开先等 180ms 再恢复：跨过外扩带与拖动时窗口跟随的短暂滑出 */
-  transition: opacity 160ms ease 180ms;
+  /* 离开即刻开始回升：**不得再加 transition-delay**。任何非零延迟都会让移出后的 160ms 里
+     透明度“冻结”在淡化值上；快速反复进出时每次进入又把过渡改成淡化方向，回升永远跑不完。
+     进入方向由命中分支的 transition-delay:0ms 保证，两个方向对称（160ms + 160ms）。 */
+  transition: opacity 160ms ease;
 }
 
 /* 命中：.is-hovering 由指针事件锁存（pet.js 的矩形判定）。
