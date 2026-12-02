@@ -1044,7 +1044,6 @@ test('U18 复核不触发：穿透会话 / 未淡化 / 已清 → 一次都不�
   // 未淡化
   const clockB = makeClock()
   const b = loadPet({ boxes: BOXES, clock: clockB })
-  b.pet.onPeekHoverCursor = () => { b.asks?.push?.(1); return Promise.resolve(null) }
   const asksB = []
   b.pet.onPeekHoverCursor = () => { asksB.push(1); return Promise.resolve(null) }
   clockB.advance(1000)
@@ -1100,6 +1099,64 @@ test('复核只清不亮：在飞复核回包「矩形内」不得点亮已清�
   release(INSIDE) // 迟到的「矩形内」
   await flush()
   assert.equal(isHovering(pet), false, '复核只能清，不能点亮')
+})
+
+test('只清不亮（直测）：hovering=false 时回包落在矩形内 → 返回 false、不点亮、无 clear 日志', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock, peek: () => Promise.resolve(INSIDE) })
+  pet.clearHoverFade('test-pre') // 先把状态清掉（悬停已结束）
+  assert.equal(isHovering(pet), false)
+
+  const lines = []
+  pet.onDebug = (m) => lines.push(m)
+  pet.setDebugHover(true)
+
+  const cleared = pet.applyCursorVerdictOutsideOnly({ nx: 0.5, ny: 0.5 }) // 120,140 在矩形内
+  assert.equal(cleared, false, '矩形内必须返回 false（没清任何东西）')
+  assert.equal(isHovering(pet), false, '复核绝不允许点亮（只清不亮）')
+  assert.deepEqual(lines.filter((l) => l.startsWith('clear')), [], '不得产生任何 clear 日志')
+  clock.advance(2000)
+  await flush()
+  assert.equal(asks.length, 0, '已清状态后不得再问')
+})
+
+test('复核预算退款：被新证据作废的回包不消耗预算（6 轮抖动后停手仍能取得有效裁决）', async () => {
+  const clock = makeClock()
+  const { pet, container, asks } = dimmedPet({ clock })
+  const pending = []
+  pet.onPeekHoverCursor = () => { asks.push(1); return new Promise((r) => { pending.push(r) }) }
+  assert.equal(asks.length, 0)
+
+  for (let i = 0; i < 6; i += 1) {
+    clock.advance(400) // 武装到期 → 发起复核
+    assert.equal(asks.length, i + 1, `第 ${i + 1} 轮必须发起复核（预算不得被作废回包吃掉）`)
+    container.dispatch('pointermove', pointer(120, 114)) // 新证据：作废这次回包
+    pending.shift()({ readable: true, cursor: { nx: 0.5, ny: 0.5 } })
+    await flush()
+    assert.equal(isHovering(pet), true)
+  }
+
+  // 停手：仍必须有一次能拿到有效答复的机会
+  clock.advance(400)
+  assert.equal(asks.length, 7, '停手后必须还能问一次（否则预算被作废回包耗尽）')
+  pending.shift()({ readable: true, cursor: null })
+  await flush()
+  assert.equal(isHovering(pet), false, '有效裁决必须生效（窗外 → 清）')
+})
+
+test('几何变更重新武装复核（事件驱动，不构成轮询）', async () => {
+  const clock = makeClock()
+  const { pet, asks } = dimmedPet({ clock, peek: () => Promise.resolve(INSIDE) })
+  clock.advance(300)
+  assert.equal(asks.length, 0)
+  pet.markHoverRectDirty() // 容器 resize / 状态文字变化 / 换肤等几何变更
+  clock.advance(399)
+  await flush()
+  assert.equal(asks.length, 0, '几何变更必须续期（不得按旧时限提前问）')
+  clock.advance(1)
+  await flush()
+  assert.equal(asks.length, 1, '续期后满 400ms 才问一次')
+  assert.equal(isHovering(pet), true, '回包在矩形内 → 保持')
 })
 
 test('复核上限：每次悬停最多问 2 次（不得退化成轮询）', async () => {

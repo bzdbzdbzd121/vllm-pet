@@ -89,6 +89,7 @@ export class PetView {
     this.onPeekHoverCursor = null
     this._recheckTimer = 0
     this._recheckUsed = 0
+    this._recheckAdopted = false // 本轮悬停是否已拿到过被采纳的答复（决定作废回包能否退还预算）
     this._recheckEpoch = 0 // 在飞复核的代次：任何新证据/清理都会 ++，迟到的回包据此作废
     this.onDebug = null // 由入口注入：诊断日志通道（VLLM_PET_DEBUG_HOVER=1 才有）
     this._debugHover = false
@@ -368,6 +369,9 @@ export class PetView {
   /** 标脏：下一次判定前重算命中矩形（只在几何可能变化时调用，不逐帧重算） */
   markHoverRectDirty() {
     this._hoverRectDirty = true
+    // 几何变了 → 「矩形内/外」的旧结论失效 → 重新武装一次复核。
+    // 这里只由真实事件触发（resize/滚动/状态文字变化/换肤/缩放），不会形成轮询。
+    this._renewHoverRecheck()
   }
 
   /**
@@ -494,6 +498,7 @@ export class PetView {
     if (next) {
       // 新的一轮悬停：复核次数清零并武装计时（之后的指针证据会继续续期）
       this._recheckUsed = 0
+      this._recheckAdopted = false
       this._renewHoverRecheck()
     } else {
       this._clearHoverRecheck()
@@ -786,18 +791,40 @@ export class PetView {
     try {
       pending = this.onPeekHoverCursor?.()
     } catch {
-      return // 问不到就当没问过（fail-safe）
+      this._refundRecheck() // 同步抛错：没有拿到答复
+      this._dbgLazy(() => 'recheck: 发起复核同步抛错 → 当没问过（不动状态）')
+      return
     }
     Promise.resolve(pending).then(
       (res) => {
-        if (epoch !== this._recheckEpoch) return // 期间有新证据/清理：这条回包作废
+        if (epoch !== this._recheckEpoch) {
+          // 期间有新证据/清理：这条回包作废，**退还预算**（它没产生任何答复）。
+          // 只在「本轮悬停还没有被采纳的答复」时退，避免把预算退成无限轮询。
+          this._refundRecheck()
+          this._dbgLazy(() => 'recheck: 回包迟到（已有新证据/已清理）→ 作废并退还预算')
+          return
+        }
         if (!this._hovering || this._clickThroughHover) return
-        if (!res || res.readable !== true) return // 读数不可用 → 不动状态
+        if (!res || res.readable !== true) {
+          // 读数不可用是**答复**（不是没答）→ 不动状态，也不退预算
+          this._dbgLazy(() => `recheck: 读数不可用（readable=${res?.readable ?? 'null'}）→ 不动状态`)
+          return
+        }
         this._dbgLazy(() => `recheck: ${res.cursor ? `nx=${Number(res.cursor.nx).toFixed(3)} ny=${Number(res.cursor.ny).toFixed(3)}` : 'null（窗外/未知）'}（第 ${this._recheckUsed} 次）`)
+        this._recheckAdopted = true
         this.applyCursorVerdictOutsideOnly(res.cursor)
       },
-      () => { /* 失败当没问过 */ }
+      () => {
+        if (epoch !== this._recheckEpoch) this._refundRecheck()
+        this._dbgLazy(() => 'recheck: 回包失败（reject）→ 不动状态（本轮预算照常消耗，避免反复追问）')
+      }
     )
+  }
+
+  /** 退还一次复核预算（仅当本轮悬停还没有被采纳的答复时；防止把预算退成轮询） */
+  _refundRecheck() {
+    if (this._recheckAdopted) return
+    this._recheckUsed = Math.max(0, this._recheckUsed - 1)
   }
 
   /**
