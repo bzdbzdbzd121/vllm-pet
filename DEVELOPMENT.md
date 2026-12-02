@@ -129,7 +129,8 @@ tests/*.test.mjs            node --test，89 个用例
    判定只在指针事件里发生（事件挂**容器**：桌面 `#app`、预览 `#pet-holder`），结果写成舞台的
    `.is-hovering` class；CSS 只负责
    `.pet-stage.hover-fade-enabled.is-hovering .pet-scale/.pet-shadow/.pet-status-wrap { opacity: var(--hover-opacity) }`
-   与 160ms / 180ms 过渡。命中矩形是**懒计算 + 脏标记**（`setStatusLine/setScale/setStatusFontSize/
+   与单段 160ms 过渡（进入与离开对称，**不得加 `transition-delay`**：任何非零延迟都会让移出后的
+   透明度“冻结”在淡化值上，快速反复进出时回升永远跑不完）。命中矩形是**懒计算 + 脏标记**（`setStatusLine/setScale/setStatusFontSize/
    setState/celebrate/applySkin`，以及容器 resize（`_watchContainerResize`，ResizeObserver）与
    容器滚动（`_watchContainerScroll`，window 上的 scroll 捕获）置脏），
    不在每帧、不在定时器里重算。resize 只重算矩形（顺带按新容器重排气泡宽度）；resize 与滚动都
@@ -141,7 +142,7 @@ tests/*.test.mjs            node --test，89 个用例
      变化」时也会派发 pointerover，每次都采信就等于把抖动引回来（实测 idle 3–5 次/3.3s、celebrate 13 次）。
    - **不要**改回 `:has(.r-hover:hover)`（或容器 `:hover`）：伪类会跟随命中测试**逐帧重算**，
      宠物自身的 bob/sway/celebrate 一直在动，静止指针会被扫过 → opacity 在设定值与 1 之间呼吸式明暗
-     （实测 3 次/3.3s，最坏连续失效 2.4–3.9s，180ms 离开宽限盖不住）。
+     （实测 3 次/3.3s，最坏连续失效 2.4–3.9s；早先的 180ms 离开宽限也盖不住，该宽限已移除）。
    - **不要**改成 `.pet-stage:hover` / `.pet-scale:hover` / `.r-svg:hover` 这类「整舞台/整窗」命中：
      那会把矩形外的空白也包进来（用户最初抱怨的就是这个）。
    - 外扩量不是保险箱而是**位移预算**：它覆盖 bob ±7、sway ±4.3、shake ±1.6；celebrate 的 −26px 超出预算，
