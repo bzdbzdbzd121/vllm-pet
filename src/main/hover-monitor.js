@@ -73,22 +73,6 @@ const isPoint = (p) => !!p && Number.isFinite(p.x) && Number.isFinite(p.y)
 const isBox = (b) => !!b && Number.isFinite(b.x) && Number.isFinite(b.y) && Number(b.width) > 0 && Number(b.height) > 0
 
 /**
- * 创建监控器。
- * @param {object} opts
- * @param {() => {x:number,y:number}} opts.getCursor 屏幕坐标（DIP，可为负/多显示器）
- * @param {() => ({x:number,y:number,width:number,height:number}|null)} opts.getBounds 窗口内容区（DIP）
- * @param {(payload: {nx:number,ny:number}|null) => void} opts.send 推给渲染层
- * @param {boolean} [opts.supported] 平台闸门，false 时全部方法都是空操作
- * @param {number} [opts.intervalMs] 采样间隔
- * @param {number} [opts.seedTtlMs] 种子有效期
- * @param {() => number} [opts.now]
- * @param {Function} [opts.setIntervalFn]
- * @param {Function} [opts.clearIntervalFn]
- * @param {(msg: string, err?: unknown) => void} [opts.log]
- * @param {(reason: 'degraded') => void} [opts.onDegrade] 监控自行降级时通知宿主（渲染层回到指针模式）
- * @param {(msg: string) => void} [opts.debug] 诊断日志（VLLM_PET_DEBUG_HOVER=1 时由 main.js 注入；默认 null）
- */
-/**
  * 阶段 3（D4）：peek 的**纯采样**。
  * 只回答「此刻光标在哪」：不碰会话、不置权威、不推送、不重启轮询 —— 与 `sync()` 的区别就在这里，
  * `sync()` 末尾会 `emit(payload, true, 'sync')` 强制推一次（查询带副作用），
@@ -114,6 +98,22 @@ export function sampleCursorOnce({ getCursor, getBounds } = {}) {
   }
 }
 
+/**
+ * 创建监控器。
+ * @param {object} opts
+ * @param {() => {x:number,y:number}} opts.getCursor 屏幕坐标（DIP，可为负/多显示器）
+ * @param {() => ({x:number,y:number,width:number,height:number}|null)} opts.getBounds 窗口内容区（DIP）
+ * @param {(payload: {nx:number,ny:number}|null) => void} opts.send 推给渲染层
+ * @param {boolean} [opts.supported] 平台闸门，false 时全部方法都是空操作
+ * @param {number} [opts.intervalMs] 采样间隔
+ * @param {number} [opts.seedTtlMs] 种子有效期
+ * @param {() => number} [opts.now]
+ * @param {Function} [opts.setIntervalFn]
+ * @param {Function} [opts.clearIntervalFn]
+ * @param {(msg: string, err?: unknown) => void} [opts.log]
+ * @param {(reason: 'degraded') => void} [opts.onDegrade] 监控自行降级时通知宿主（渲染层回到指针模式）
+ * @param {(msg: string) => void} [opts.debug] 诊断日志（VLLM_PET_DEBUG_HOVER=1 时由 main.js 注入；默认 null）
+ */
 export function createHoverMonitor({
   getCursor,
   getBounds,
